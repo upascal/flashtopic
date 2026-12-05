@@ -26,7 +26,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from flashtopic.corpus import UniqueIndex
+from flashtopic.corpus.sentences import UniqueIndex
 from flashtopic.store.base import Chunk, Row
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

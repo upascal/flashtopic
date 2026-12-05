@@ -137,12 +137,20 @@ def export_spotcheck(
 
 
 def spotcheck_agreement(name: str = "spotcheck") -> dict:
-    """Read the filled sheet → overall + per-topic LLM↔human agreement."""
+    """Read the filled sheet → overall + per-topic LLM↔human agreement.
+
+    ``majority_baseline`` is the agreement of always giving the humans' more common label:
+    overall agreement only means something above it (warns when one label is too rare).
+    """
+    from flashtopic.prevalence.preflight import label_balance
+
     df = pd.read_csv(_OUT_DIR / f"{name}.csv")
     df = df[df["human"].apply(lambda x: str(x).strip() in {"0", "1"})].copy()
     if df.empty:
-        return {"n": 0, "overall": None, "per_topic": {}}
+        return {"n": 0, "overall": None, "majority_baseline": None, "per_topic": {}}
     df["human"] = df["human"].astype(int)
     df["agree"] = (df["human"] == df["judge"]).astype(int)
     per_topic = df.groupby("topic_id")["agree"].mean().round(3).to_dict()
-    return {"n": len(df), "overall": round(df["agree"].mean(), 3), "per_topic": per_topic}
+    bal = label_balance(df["human"], warn="spot-check agreement")
+    return {"n": len(df), "overall": round(df["agree"].mean(), 3),
+            "majority_baseline": round(bal.majority_rate, 3), "per_topic": per_topic}

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 
-from flashtopic.terms import _STOPWORDS
+from flashtopic.corpus.stopwords import STOPWORDS
 
 _CONTENT_POS = {"NOUN", "PROPN", "ADJ", "VERB"}
 _DEFAULT_MODEL = "en_core_web_sm"
@@ -54,7 +54,7 @@ def lemmatize_corpus(
             if not tok.is_alpha or tok.is_stop or tok.pos_ not in _CONTENT_POS:
                 continue
             lemma = tok.lemma_.lower()
-            if len(lemma) < 2 or lemma in _STOPWORDS:
+            if len(lemma) < 2 or lemma in STOPWORDS:
                 continue
             if lemma not in seen:
                 seen[lemma] = None

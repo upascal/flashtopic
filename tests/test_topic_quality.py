@@ -7,7 +7,7 @@ import pytest
 
 from flashtopic.prevalence.codebook import build_codebook
 from flashtopic.prevalence.topics import Topic
-from flashtopic.sampling import cluster_coherence, coverage_exemplars, typical_exemplars
+from flashtopic.cluster.exemplars import cluster_coherence, coverage_exemplars, typical_exemplars
 
 
 def _has_spacy() -> bool:
@@ -27,13 +27,13 @@ needs_spacy = pytest.mark.skipif(not _has_spacy(), reason="spacy + en_core_web_s
 # Fragments never reach the clustered body stream
 # --------------------------------------------------------------------------- #
 def _kinds(text):
-    from flashtopic.corpus import _process_section
+    from flashtopic.corpus.sentences import _process_section
 
     return _process_section(text, 4)
 
 
 def test_table_rows_are_fragments():
-    from flashtopic.corpus import is_table_row
+    from flashtopic.corpus.sentences import is_table_row
 
     assert is_table_row("| Area | Needed treatment |")
     assert is_table_row("|---|---|")

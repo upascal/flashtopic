@@ -35,7 +35,7 @@ python -m spacy download en_core_web_trf  # optional: higher-accuracy NER / lemm
 ```
 
 To pin a release, which a project depending on flashtopic should do, add the tag:
-`flashtopic @ git+https://github.com/upascal/flashtopic@v0.6.0`. If you only need the LLM
+`flashtopic @ git+https://github.com/upascal/flashtopic@v0.7.0`. If you only need the LLM
 gateway or the prevalence estimators, the core install without an extra is enough.
 
 Set `Workspace(spacy_model="en_core_web_trf")` to run the NER + distinctiveness stages
@@ -51,7 +51,7 @@ needs **no API key**; only the LLM-labeling and prevalence-judge stages do — c
 
 ```python
 from flashtopic import Workspace
-from flashtopic.ingest import load_docs
+from flashtopic.corpus import load_docs
 from flashtopic.pipeline import run_pipeline
 
 ws = Workspace(base_dir="runs")              # no corpus_topic: a general, mixed corpus
@@ -223,6 +223,44 @@ All cluster L2-normalized vectors (≡ spherical k-means); centroids are renorma
 `distinctive_terms(..., method=...)`: `log_odds` (Monroe weighted log-odds-ratio with a
 Dirichlet prior — default, most robust at *distinguishing*), `ctfidf` (BERTopic-style,
 frequency-driven), or `tfidf` (legacy).
+
+## Package layout
+
+A stage with more than one module is a subpackage; shared pieces and entry points stay at the top.
+
+```
+flashtopic/
+  config.py schema.py protocols.py llm.py embed.py   shared
+  pipeline.py cli.py                                  entry points
+  corpus/     ingest, chunking, sentences, ner, aliases, distinct, stopwords
+  cluster/    backends, sweep, levels, exemplars, merge
+  label/      terms, llm_labels, hierarchy
+  store/      VectorStore, FileStore, DuckDBStore
+  prevalence/ codebooks, judge, classifier, surrogate, estimators
+```
+
+### Upgrading from 0.6
+
+0.7.0 moved modules with no compatibility shims. `from flashtopic import …`,
+`from flashtopic.corpus import …` and `from flashtopic.label import …` still work;
+these paths changed:
+
+| 0.6 | 0.7 |
+|---|---|
+| `flashtopic.ingest` | `flashtopic.corpus.ingest` (or `flashtopic.corpus`) |
+| `flashtopic.chunking` | `flashtopic.corpus.chunking` |
+| `flashtopic.corpus` (module) | `flashtopic.corpus.sentences` (public names re-exported by `flashtopic.corpus`) |
+| `flashtopic.ner` | `flashtopic.corpus.ner` |
+| `flashtopic.aliases` | `flashtopic.corpus.aliases` |
+| `flashtopic.distinct` | `flashtopic.corpus.distinct` |
+| `flashtopic.terms` | `flashtopic.label.terms` (or `flashtopic.label`) |
+| `flashtopic.label` (module) | `flashtopic.label.llm_labels` (public names re-exported by `flashtopic.label`) |
+| `flashtopic.label_hierarchy` | `flashtopic.label.hierarchy` (or `flashtopic.label`) |
+| `flashtopic.sampling` | `flashtopic.cluster.exemplars` (or `flashtopic.cluster`) |
+| `flashtopic.merge` | `flashtopic.cluster.merge` (or `flashtopic.cluster`) |
+
+`flashtopic.terms._STOPWORDS` is now `flashtopic.corpus.stopwords.STOPWORDS`. Private names
+(leading `_`) are only importable from their concrete module, e.g. `flashtopic.label.llm_labels`.
 
 ## Dev notes
 

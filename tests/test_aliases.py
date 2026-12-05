@@ -4,7 +4,7 @@ import pytest
 
 pytest.importorskip("rapidfuzz")
 
-from flashtopic.aliases import aggregate_entities, build_alias_map
+from flashtopic.corpus.aliases import aggregate_entities, build_alias_map
 
 
 def _ent(surface, label, norm=None):

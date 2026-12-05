@@ -47,3 +47,21 @@ def test_calibrate_cutoff_finds_a_high_threshold():
     assert 0.69 <= cut <= 0.77 and acc > 0.97
     with pytest.raises(ValueError):
         calibrate_cutoff([0.5, np.nan], [1, 0])
+
+
+def test_label_balance_counts_and_majority_baseline():
+    from flashtopic.prevalence.preflight import label_balance
+
+    b = label_balance([1] * 146 + [0] * 4)
+    assert (b.n, b.n_pos, b.n_neg, b.enough) == (150, 146, 4, False)
+    assert b.majority_rate == 146 / 150
+    assert label_balance([1] * 20 + [0] * 12).enough
+
+
+def test_one_sided_gold_warns_in_calibrate_cutoff():
+    from flashtopic.prevalence.preflight import OneSidedLabelsWarning
+
+    y = np.array([1] * 146 + [0] * 4)
+    p = np.where(y == 1, 0.9, 0.4)
+    with pytest.warns(OneSidedLabelsWarning, match="146 yes / 4 no"):
+        calibrate_cutoff(p, y)

@@ -97,9 +97,12 @@ class PilotResult:
 def _auc_brier(y, p) -> tuple[float, float]:
     from sklearn.metrics import brier_score_loss, roc_auc_score
 
+    from flashtopic.prevalence.preflight import label_balance
+
     m = ~np.isnan(p)
     if m.sum() < 2 or len(set(y[m].tolist())) < 2:
         return float("nan"), float("nan")
+    label_balance(y[m], warn="presence AUC")
     return float(roc_auc_score(y[m], p[m])), float(brier_score_loss(y[m], p[m]))
 
 

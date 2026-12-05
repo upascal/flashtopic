@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from flashtopic.corpus import build_sentence_corpus, build_unique_index
-from flashtopic.ingest import to_docs
-from flashtopic.sampling import coverage_exemplars
+from flashtopic.corpus.sentences import build_sentence_corpus, build_unique_index
+from flashtopic.corpus.ingest import to_docs
+from flashtopic.cluster.exemplars import coverage_exemplars
 from flashtopic.schema import Doc
-from flashtopic.terms import distinctive_terms
+from flashtopic.label.terms import distinctive_terms
 
 
 # ---- ingest ---------------------------------------------------------------- #
@@ -127,7 +127,7 @@ def test_ner_extracts_person_and_place():
     spacy = pytest.importorskip("spacy")
     if not spacy.util.is_package("en_core_web_sm"):
         pytest.skip("en_core_web_sm not installed")
-    from flashtopic.ner import extract_entities
+    from flashtopic.corpus.ner import extract_entities
 
     entity_lists, entity_df, *_ = extract_entities(
         ["Marie Curie won two Nobel prizes.", "Lyon hosted the conference in 1998."]
@@ -141,7 +141,7 @@ def test_distinctiveness_lemmatizes_and_scores():
     spacy = pytest.importorskip("spacy")
     if not spacy.util.is_package("en_core_web_sm"):
         pytest.skip("en_core_web_sm not installed")
-    from flashtopic.distinct import lemmatize_corpus, sentence_distinctiveness
+    from flashtopic.corpus.distinct import lemmatize_corpus, sentence_distinctiveness
 
     lemma_sets, surf, df = lemmatize_corpus(
         ["The films were watched widely.", "A rare hydra appeared once."]

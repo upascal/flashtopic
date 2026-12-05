@@ -24,7 +24,7 @@ from typing import Any, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
-from flashtopic.corpus import UniqueIndex
+from flashtopic.corpus.sentences import UniqueIndex
 
 
 @dataclass

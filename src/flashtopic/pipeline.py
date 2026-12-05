@@ -26,10 +26,10 @@ from typing import Iterable
 import numpy as np
 
 from flashtopic.cluster import SweepResult, spherical_kmeans, sweep_k
-from flashtopic.corpus import SentenceRecord, UniqueIndex, build_sentence_corpus, build_unique_index
+from flashtopic.corpus.sentences import SentenceRecord, UniqueIndex, build_sentence_corpus, build_unique_index
 from flashtopic.embed import embed_texts, get_encoder
-from flashtopic.sampling import cluster_coherence, coverage_exemplars, typical_exemplars
-from flashtopic.terms import distinctive_terms
+from flashtopic.cluster.exemplars import cluster_coherence, coverage_exemplars, typical_exemplars
+from flashtopic.label.terms import distinctive_terms
 
 _SIBLING_CAP = 1500
 
@@ -197,7 +197,7 @@ def cluster_corpus(
     # 5. optional near-duplicate merge (remaps cluster ids)
     dropped: list[str] = []
     if merge:
-        from flashtopic.merge import complete_linkage_term_merge
+        from flashtopic.cluster.merge import complete_linkage_term_merge
 
         cids = sorted(ev.terms)
         mapping, dropped = complete_linkage_term_merge(
@@ -216,7 +216,7 @@ def cluster_corpus(
     label_text: dict[int, str] = {}
     label_meta: dict[int, dict] = {}
     if label_model:
-        from flashtopic.label import AtomEvidence, label_atoms_all
+        from flashtopic.label.llm_labels import AtomEvidence, label_atoms_all
 
         evidence = {c: AtomEvidence(atom_id=c, terms=ev.terms[c], exemplars=ev.exemplars[c])
                     for c in ev.terms}

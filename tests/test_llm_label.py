@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import flashtopic.llm as llm
-from flashtopic.label import (
+from flashtopic.label.llm_labels import (
     AtomEvidence,
     _atom_system_prompt,
     _group_system_prompt,
@@ -86,7 +86,7 @@ def test_batch_by_similarity_single_batch_when_small():
 # ---- optional live atom label --------------------------------------------- #
 @pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="no OPENROUTER_API_KEY")
 def test_live_atom_label():
-    from flashtopic.label import label_atom
+    from flashtopic.label.llm_labels import label_atom
 
     ev = AtomEvidence(
         atom_id=0,

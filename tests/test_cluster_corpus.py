@@ -39,7 +39,7 @@ def _docs(n=12):
 
 
 def test_cluster_corpus_is_storeless(tmp_path, monkeypatch):
-    from flashtopic.corpus import build_sentence_corpus, build_unique_index
+    from flashtopic.corpus.sentences import build_sentence_corpus, build_unique_index
     from flashtopic.pipeline import ClusterResult, cluster_corpus
 
     monkeypatch.chdir(tmp_path)  # any stray write would land (and be detected) here
@@ -70,7 +70,7 @@ def test_cluster_corpus_rejects_mismatched_embeddings():
 
 
 def test_from_result_feeds_prevalence(tmp_path, monkeypatch):
-    from flashtopic.corpus import build_sentence_corpus, build_unique_index
+    from flashtopic.corpus.sentences import build_sentence_corpus, build_unique_index
     from flashtopic.pipeline import cluster_corpus
     from flashtopic.prevalence import RunContext, build_surrogate
 

@@ -27,7 +27,7 @@ def _cmd_backends(_args) -> int:
 
 def _cmd_cluster(args) -> int:
     from flashtopic.config import Workspace
-    from flashtopic.ingest import load_docs
+    from flashtopic.corpus.ingest import load_docs
     from flashtopic.pipeline import run_pipeline
 
     docs = load_docs(args.jsonl, text_field=args.text_field, id_field=args.id_field)

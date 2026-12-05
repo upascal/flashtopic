@@ -22,7 +22,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from flashtopic.corpus import UniqueIndex
+from flashtopic.corpus.sentences import UniqueIndex
 from flashtopic.store.base import Chunk, Row
 
 

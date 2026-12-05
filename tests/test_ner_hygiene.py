@@ -4,8 +4,8 @@ These pin the fixes for the two observed artifact classes: clitic entities ("n't
 and cross-sentence-boundary spans from lettered enumerations ("World War II. B.").
 """
 
-from flashtopic.chunking import split_list_units
-from flashtopic.ner import (
+from flashtopic.corpus.chunking import split_list_units
+from flashtopic.corpus.ner import (
     _acceptable_norm,
     _clean_feed,
     _clean_surface,
@@ -107,7 +107,7 @@ def test_bullet_then_enumerator_marker_does_not_leak():
 
 
 def test_no_unit_ever_contains_the_marker():
-    from flashtopic.chunking import _LIST_BREAK_MARKER
+    from flashtopic.corpus.chunking import _LIST_BREAK_MARKER
 
     shapes = [
         "- * Double marker alpha beta gamma delta.",

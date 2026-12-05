@@ -37,7 +37,7 @@ def test_runcontext_inverts_membership():
 
 
 def test_runcontext_from_result_reconstructs_doc_texts():
-    from flashtopic.corpus import SentenceRecord, UniqueIndex
+    from flashtopic.corpus.sentences import SentenceRecord, UniqueIndex
     from flashtopic.pipeline import ClusterResult
 
     records = [

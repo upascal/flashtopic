@@ -19,7 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from flashtopic.embed import Encoder
-from flashtopic.terms import TermScorer
+from flashtopic.label.terms import TermScorer
 
 # An Embedder is exactly the existing ``Encoder`` protocol — alias it so consumers can
 # import either name from one place. Returns ``(N, d)`` float32, L2-normalized.
@@ -54,9 +54,9 @@ class SphericalKMeans:
 class Labeler(Protocol):
     """Turn per-cluster evidence into labels (async; e.g. an LLM gateway).
 
-    ``evidence`` maps cluster id → :class:`flashtopic.label.AtomEvidence`; the return maps
+    ``evidence`` maps cluster id → :class:`flashtopic.label.llm_labels.AtomEvidence`; the return maps
     cluster id → a dict carrying at least ``specific_topic``. The default is
-    ``flashtopic.label.label_atoms_all``.
+    ``flashtopic.label.llm_labels.label_atoms_all``.
     """
 
     async def label(self, evidence: dict[int, Any], *, model: str,

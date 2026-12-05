@@ -1,6 +1,6 @@
-"""Hierarchical contrastive labeling — the driver for ``label.py``'s group labeler.
+"""Hierarchical contrastive labeling — the driver for ``llm_labels.py``'s group labeler.
 
-``label.py`` ships :func:`label_group` / :func:`label_level_all` /
+``llm_labels.py`` ships :func:`label_group` / :func:`label_level_all` /
 :func:`batch_by_similarity` but no orchestrator that turns a clustering's tiers into
 contrastive calls. This module is that driver.
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from flashtopic.label import (
+from flashtopic.label.llm_labels import (
     ChildEvidence,
     _group_hash,
     batch_by_similarity,

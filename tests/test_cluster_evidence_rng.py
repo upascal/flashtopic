@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import flashtopic.pipeline as pipeline
-from flashtopic.corpus import UniqueIndex
+from flashtopic.corpus.sentences import UniqueIndex
 from flashtopic.pipeline import _SIBLING_CAP, _cluster_evidence
 
 

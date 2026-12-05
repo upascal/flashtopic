@@ -15,6 +15,7 @@ model is accurate on whole documents. Calibrate the cut-off on gold docs for tha
 from __future__ import annotations
 
 import hashlib
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +99,46 @@ async def preflight(
     return res
 
 
+MIN_PER_CLASS = 10  # below this many yes (or no) labels, agreement and AUC say little
+
+
+class OneSidedLabelsWarning(UserWarning):
+    """Gold labels with too few of one answer to judge a reader against them."""
+
+
+@dataclass(frozen=True)
+class LabelBalance:
+    """How many yes and no labels a comparison rests on, and what always guessing the
+    majority answer would score. Agreement near ``majority_rate`` means nothing, and an AUC
+    over a handful of negatives (or positives) is mostly noise."""
+
+    n: int
+    n_pos: int
+    n_neg: int
+    majority_rate: float  # agreement of always answering the more common label
+    enough: bool  # both classes have at least min_per_class labels
+
+    def describe(self) -> str:
+        return (f"{self.n_pos} yes / {self.n_neg} no; always answering "
+                f"{'yes' if self.n_pos >= self.n_neg else 'no'} agrees {self.majority_rate:.0%}")
+
+
+def label_balance(y, *, min_per_class: int = MIN_PER_CLASS, warn: str | None = None) -> LabelBalance:
+    """Count yes/no in gold labels ``y``. With ``warn`` (a short description of the
+    comparison), emits :class:`OneSidedLabelsWarning` when either class is below
+    ``min_per_class``, e.g. a corpus where nearly every document is a yes."""
+    y = np.asarray(y, int)
+    n, n_pos = len(y), int(y.sum())
+    n_neg = n - n_pos
+    b = LabelBalance(n, n_pos, n_neg, max(n_pos, n_neg) / n if n else float("nan"),
+                     min(n_pos, n_neg) >= min_per_class)
+    if warn and not b.enough:
+        warnings.warn(f"{warn}: {b.describe()}; with fewer than {min_per_class} of one label the "
+                      "comparison can't tell a good reader from one that always gives the same "
+                      "answer", OneSidedLabelsWarning, stacklevel=2)
+    return b
+
+
 def calibrate_cutoff(
     p, y, *, grid=np.round(np.arange(0.30, 0.951, 0.01), 2), k: int = 5, seed: int = 0,
 ) -> tuple[float, float]:
@@ -109,6 +150,9 @@ def calibrate_cutoff(
     ``(cutoff, cv_agreement)``: the median of the per-fold best cut-offs, and the mean
     held-out agreement those fold cut-offs achieve. Unweighted, so on a stratified gold
     sample it says how well ``p`` separates, not the corpus rate at that cut-off.
+
+    Warns (:class:`OneSidedLabelsWarning`) when the gold has too few of one label: then
+    ``cv_agreement`` should be read against :func:`label_balance`'s ``majority_rate``.
     """
     p = np.asarray(p, float)
     y = np.asarray(y, int)
@@ -116,6 +160,7 @@ def calibrate_cutoff(
     p, y = p[ok], y[ok]
     if len(p) < k:
         raise ValueError(f"need at least {k} labeled probabilities, got {len(p)}")
+    label_balance(y, warn="calibrate_cutoff")
     folds = np.random.default_rng(seed).permutation(len(p)) % k
     cuts, accs = [], []
     for f in range(k):

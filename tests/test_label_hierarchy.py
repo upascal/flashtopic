@@ -1,4 +1,4 @@
-"""Orchestration test for label_hierarchy.label_levels (no real LLM).
+"""Orchestration test for flashtopic.label.hierarchy.label_levels (no real LLM).
 
 Stubs the structured LLM call to echo child refs back, then asserts the driver groups
 children under parents, batches oversized groups, threads refs through, and returns a
@@ -15,8 +15,8 @@ import pytest
 
 
 def _stub_call(monkeypatch):
-    from flashtopic import label as label_mod
-    from flashtopic.label import ContrastiveChild, ContrastiveGroup
+    from flashtopic.label import llm_labels as label_mod
+    from flashtopic.label.llm_labels import ContrastiveChild, ContrastiveGroup
     from flashtopic.llm import LLMResult
 
     async def fake_structured(system, user, model, schema, **kw):
@@ -36,7 +36,7 @@ def _stub_call(monkeypatch):
 
 def test_label_levels_labels_every_tier(monkeypatch):
     _stub_call(monkeypatch)
-    from flashtopic.label_hierarchy import label_levels
+    from flashtopic.label.hierarchy import label_levels
 
     # 8 uniques, one per fine cluster. 3 tiers: 2 super, 4 meta, 8 fine.
     fine = np.arange(8)
@@ -70,7 +70,7 @@ def test_label_levels_labels_every_tier(monkeypatch):
 
 def test_label_levels_flat_single_root(monkeypatch):
     _stub_call(monkeypatch)
-    from flashtopic.label_hierarchy import label_levels
+    from flashtopic.label.hierarchy import label_levels
 
     fine = np.array([0, 1, 2, 3, 4])
     E = np.random.default_rng(1).normal(size=(5, 8)).astype(np.float32)

@@ -3,7 +3,7 @@
 NER produces one key per distinct string, so "US" / "U.S." / "United States" and
 "Curie" / "Marie Curie" count as unrelated entities. This module folds a corpus's
 per-text entity lists (``[{surface, label, norm}, ...]`` as produced by
-:mod:`flashtopic.ner`) into an alias map ``{norm: canonical_norm}`` using three
+:mod:`flashtopic.corpus.ner`) into an alias map ``{norm: canonical_norm}`` using three
 deterministic, rule-based passes over a union-find:
 
 1. acronym ↔ expansion (ORG/EVENT/GPE-LOC): "UN" → "united nations", but only when
@@ -54,7 +54,7 @@ class EntityStats:
 def aggregate_entities(entity_lists: list[list[dict] | None]) -> dict[str, EntityStats]:
     """Fold per-text entity lists into ``{norm: EntityStats}``.
 
-    Each text's list is already deduped by norm (the :func:`flashtopic.ner.extract_entities`
+    Each text's list is already deduped by norm (the :func:`flashtopic.corpus.ner.extract_entities`
     contract), so incrementing per entry gives df = number of texts, matching the
     downstream aggregation semantics.
     """

@@ -24,16 +24,8 @@ from typing import Callable, Iterable
 
 import numpy as np
 
-# Structural English noise only. Domain words come from the caller via
-# `extra_stopwords`, not from this module.
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "for", "with",
-    "as", "by", "at", "from", "that", "this", "these", "those", "it", "its",
-    "was", "were", "is", "are", "be", "been", "being", "had", "has", "have",
-    "their", "they", "them", "his", "her", "he", "she", "which", "who", "whom",
-    "also", "would", "could", "should", "while", "during", "such", "into",
-    "not", "no", "than", "then", "there", "here", "more", "most", "some", "other",
-}
+from flashtopic.corpus.stopwords import STOPWORDS  # structural English only; domain words come via `extra_stopwords`
+
 _TOKEN_RE = re.compile(r"[a-z][a-z'\-]+")
 
 # A scorer maps (member presence-counts, sibling presence-counts, totals) → ranked terms.
@@ -41,7 +33,7 @@ TermScorer = Callable[..., list[tuple[float, str]]]
 
 
 def _make_tokenizer(extra_stopwords: Iterable[str] | None):
-    stop = set(_STOPWORDS)
+    stop = set(STOPWORDS)
     if extra_stopwords:
         stop |= {w.lower() for w in extra_stopwords}
 

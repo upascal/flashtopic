@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from flashtopic.chunking import (
+from flashtopic.corpus.chunking import (
     _split_sentences_spacy,
     parse_sections,
     split_list_units,
