@@ -105,14 +105,18 @@ def per_model_sample(rows: Sequence[Mapping], *, per_model: int, sample_per_mode
 
 def sweep_and_tag(sample: Mapping, groups: Mapping, *, corpus_topic: str, model: str, cache_dir: str | Path,
                   roles: Sequence[str] = (), categories: Mapping[str, str] | None = None, tag_top: int = 2000,
-                  log: Callable = print) -> tuple[dict, pd.DataFrame, float]:
+                  log: Callable = print, on_cost: Callable[[str, float], None] | None = None,
+                  ) -> tuple[dict, pd.DataFrame, float]:
     """Sweep and tag ``sample`` (cached in ``cache_dir``). Returns (entities, tags, cost).
     The cache is keyed by the prompt, so changing ``corpus_topic``, ``roles`` or ``categories``
-    sweeps again (and costs money)."""
+    sweeps again (and costs money). ``on_cost(part, usd)`` is called as each part finishes
+    (``"sweep"``, then ``"tag"``), so a failure in the tagging doesn't lose the sweep's spend."""
     d = Path(cache_dir)
     d.mkdir(parents=True, exist_ok=True)
     res = run_sweep(sample, corpus_topic=corpus_topic, roles=tuple(roles), categories=categories, model=model,
                     cache_path=d / "entities_raw.jsonl")
+    if on_cost:
+        on_cost("sweep", res.cost)
     if res.failed:
         log(f"   sweep: {len(res.failed)} answers failed (rerun to retry); first: {res.failed[0][1][:200]}")
         if len(res.failed) == len(sample):
@@ -122,6 +126,8 @@ def sweep_and_tag(sample: Mapping, groups: Mapping, *, corpus_topic: str, model:
     ng = sweep_match(ngram_table(sample, g, min_docs=3), compile_vocab(mentions))
     tags, tcost = run_tag(ng, sample, corpus_topic=corpus_topic, model=model, top=tag_top,
                           cache_path=d / "ngram_tags.jsonl")
+    if on_cost:
+        on_cost("tag", tcost)
     tags.to_csv(d / "keyword_candidates.csv", index=False)
     log(f"   {d.name}: {len(sample)} swept ({res.asked} new, ${res.cost:.3f}); {len(tags)} n-grams tagged (${tcost:.3f})")
     return res.entities, tags[TAG_COLS], res.cost + tcost

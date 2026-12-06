@@ -31,6 +31,7 @@ _config = {
     "base_url": os.environ.get("OPENROUTER_BASE_URL", _DEFAULT_BASE_URL),
 }
 _client: AsyncOpenAI | None = None
+_client_loop = None
 
 
 def configure_llm(*, api_key: str | None = None, base_url: str | None = None) -> None:
@@ -44,7 +45,16 @@ def configure_llm(*, api_key: str | None = None, base_url: str | None = None) ->
 
 
 def get_client() -> AsyncOpenAI:
-    global _client
+    """The client for the running event loop. Its connection pool belongs to the loop that
+    first used it, so each ``asyncio.run`` gets a new client: reusing one after its loop has
+    closed fails with "Event loop is closed" (e.g. a sweep followed by n-gram tagging)."""
+    global _client, _client_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _client is not None and loop is not None and _client_loop is not loop:
+        _client = None
     if _client is None:
         key = _config["api_key"] or os.environ.get("OPENROUTER_API_KEY")
         if not key:
@@ -53,7 +63,7 @@ def get_client() -> AsyncOpenAI:
                 "(see .env.example), or call configure_llm(api_key=...). Only the LLM "
                 "labeling / prevalence-judge stages need it — clustering runs without a key."
             )
-        _client = AsyncOpenAI(base_url=_config["base_url"], api_key=key)
+        _client, _client_loop = AsyncOpenAI(base_url=_config["base_url"], api_key=key), loop
     return _client
 
 

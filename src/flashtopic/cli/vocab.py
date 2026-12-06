@@ -375,7 +375,8 @@ def _status_text(d: dict) -> str:
         lines.append(f"{r['run']}:")
         for name, s in r["stages"].items():
             cost = f"  ${s['cost']:.3f}" if s.get("cost") else ""
-            lines.append(f"  {name:<8} {s['status']}{cost}")
+            free = "  (plan.yaml exists: reused, $0)" if s.get("free") else ""
+            lines.append(f"  {name:<8} {s['status']}{cost}{free}")
         for g, s in r["gates"].items():
             lines.append(f"  {g + ' gate':<12} {s['status']}" + (f" ({s['hash8']})" if s["hash8"] else ""))
         budget = f" of ${r['budget']:.2f}" if r["budget"] is not None else ""
@@ -475,14 +476,20 @@ def cmd_sweep(args, out: Out) -> int:
         _spend(out, args, project, run, est, f"sweeping {n_new} answers and tagging n-grams",
                f"flashtopic vocab sweep {run.name}")
         _llm(run)
+        model = run.settings["sweep"]["model"]
+
+        def spent(part, usd, run=run, model=model):  # each part goes to the ledger as it finishes
+            if usd:
+                project.record_cost(run, "sweep", usd, model=model, part=part)
+
         try:
             entities, tags, cost = sweep_and_tag(sample, groups, corpus_topic=_topic(run, prompt),
-                                                 model=run.settings["sweep"]["model"], cache_dir=run.out,
+                                                 model=model, cache_dir=run.out,
                                                  roles=run.settings["sweep"]["roles"] or (),
-                                                 tag_top=run.settings["sweep"]["tag_top"], log=_log_writer(out))
+                                                 tag_top=run.settings["sweep"]["tag_top"], log=_log_writer(out),
+                                                 on_cost=spent)
         except RuntimeError as e:
             raise _llm_failure(run, "sweep", str(e)) from e
-        project.record_cost(run, "sweep", cost, model=run.settings["sweep"]["model"])
         missing = len(sample) - len(entities)
         if missing:
             raise CliError("PARTIAL", f"{run.name}: {missing} of {len(sample)} answers failed to sweep "

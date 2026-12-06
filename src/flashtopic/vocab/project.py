@@ -493,6 +493,9 @@ class Project:
             rec = st["stages"].get(stage, {})
             stages[stage] = {"status": self.stage_status(run, stage), "done_at": rec.get("done_at"),
                              "cost": rec.get("cost", 0.0)}
+            if stage == "plan" and stages[stage]["status"] != "done":
+                # an existing plan.yaml with its 'same' groups is reused: `vocab plan` makes no LLM call
+                stages[stage]["free"] = _plan_complete(run.out / "plan.yaml")
         gates = {}
         for g in GATES:
             s, h8 = self.gate_status(run, g)
@@ -515,6 +518,18 @@ class Project:
         if gates["tables"]["status"] != "approved":
             return f"flashtopic vocab approve tables {run.name} --confirm {gates['tables']['hash8']}"
         return None
+
+
+def _plan_complete(path: Path) -> bool:
+    """True if ``path`` is a plan that ``run_plan`` would reuse without an LLM call: it exists,
+    parses, and has its 'same' groups (an empty list counts; a missing key doesn't)."""
+    import yaml
+
+    try:
+        d = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return False
+    return isinstance(d, dict) and bool(d.get("axes")) and d.get("same") is not None
 
 
 def _unknown_keys(block: Mapping, schema: Mapping, where: str) -> list[str]:

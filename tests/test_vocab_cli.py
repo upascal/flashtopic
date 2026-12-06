@@ -70,6 +70,9 @@ def proj(tmp_path, monkeypatch):
         ex.TAGS.to_csv(Path(cache_dir) / "keyword_candidates.csv", index=False)
         (Path(cache_dir) / "ngram_tags.jsonl").write_text("")
         kw.get("log", print)(f"   {len(sample)} swept")  # the real one logs through log= too
+        if kw.get("on_cost"):  # the real one reports each part as it finishes
+            kw["on_cost"]("sweep", 0.10)
+            kw["on_cost"]("tag", 0.02)
         return ents, ex.TAGS, 0.12
 
     def propose_plan(*a, **kw):
@@ -221,6 +224,39 @@ def test_only_transient_failures_exit_75(proj, capsys, monkeypatch, err, rc, ret
     e = json.loads(out)["error"]
     assert got == rc and e["retryable"] is retryable
     assert e["code"] == ("LLM_RETRYABLE" if retryable else "LLM_FAILED")
+
+
+def test_sweep_spend_is_kept_when_the_tagging_crashes(proj, capsys, monkeypatch):
+    def sweep_then_crash(*a, on_cost=None, **kw):
+        on_cost("sweep", 0.4)  # the sweep finished and paid
+        raise RuntimeError("Event loop is closed")  # then the tagging failed
+
+    monkeypatch.setattr("flashtopic.vocab.pipeline.sweep_and_tag", sweep_then_crash)
+    rc, _, _ = js(capsys, "sweep", "--yes")
+    assert rc != 0
+    rows = [json.loads(x) for x in Path("out/breakfast/costs.jsonl").read_text().splitlines()]
+    assert [(r["stage"], r["part"], r["cost"]) for r in rows] == [("sweep", "sweep", 0.4)]
+    st = js(capsys, "status", "breakfast")[1]["runs"][0]
+    assert st["spent"] == 0.4 and st["stages"]["sweep"]["status"] != "done"
+
+
+def test_status_says_when_the_plan_stage_is_free(proj, capsys):
+    import copy
+
+    from flashtopic.vocab.plan import save_plan
+
+    ex = _example()
+    out = Path("out/breakfast")
+    out.mkdir(parents=True)
+    plan = copy.deepcopy(ex.PLAN)
+    plan.same = None  # not proposed yet: `vocab plan` would pay for the 'same' groups
+    save_plan(plan, out / "plan.yaml")
+    assert js(capsys, "status", "breakfast")[1]["runs"][0]["stages"]["plan"]["free"] is False
+    plan.same = []  # complete: reused as it is
+    save_plan(plan, out / "plan.yaml")
+    st = js(capsys, "status", "breakfast")[1]["runs"][0]
+    assert st["stages"]["plan"]["free"] is True
+    assert "plan.yaml exists: reused, $0" in cli(capsys, "status", "breakfast")[1]
 
 
 def test_failure_message_marks_only_transient_errors():

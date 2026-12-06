@@ -35,7 +35,7 @@ python -m spacy download en_core_web_trf  # optional: higher-accuracy NER / lemm
 ```
 
 To pin a release, which a project depending on flashtopic should do, add the tag:
-`flashtopic @ git+https://github.com/upascal/flashtopic@v0.8.0`. If you only need the LLM
+`flashtopic @ git+https://github.com/upascal/flashtopic@v0.8.1`. If you only need the LLM
 gateway or the prevalence estimators, the core install without an extra is enough.
 
 Set `Workspace(spacy_model="en_core_web_trf")` to run the NER + distinctiveness stages
