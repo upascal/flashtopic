@@ -1,17 +1,29 @@
-"""flashtopic CLI: cluster a JSONL corpus into labeled topics.
+"""flashtopic CLI: cluster a JSONL corpus into labeled topics, and build keyword tables.
 
     flashtopic backends                       # list available clustering backends
     flashtopic cluster docs.jsonl.gz --k 60   # fixed k
     flashtopic cluster docs.jsonl --k-range 20 200 --strategy elbow --merge
     flashtopic cluster docs.jsonl --k 60 --label-model anthropic/claude-haiku-4.5 \
         --topic "1990s science fiction novels"   # optional, only if the corpus has one
+    flashtopic vocab status                   # keyword tables: see `flashtopic vocab --help`
+    flashtopic skill install                  # agent skills for this version → .claude/skills/
+    flashtopic help exit-codes
+
+Imports stay light at the top: each command imports what it needs, so ``--help`` is fast.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
+
+from flashtopic.cli.vocab import EXIT_CODES_HELP, USAGE, CliError, Parser, emit_error, run_command
+from flashtopic.cli.skill import add_parser as add_skill
+from flashtopic.cli.vocab import add_parser as add_vocab
+
+HELP_TOPICS = {"exit-codes": EXIT_CODES_HELP}
 
 
 def _cmd_backends(_args) -> int:
@@ -57,9 +69,27 @@ def _cmd_cluster(args) -> int:
     return 0
 
 
-def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="flashtopic", description="Fast GPU topic modeling + prevalence.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+def _cmd_help(args) -> int:
+    topic = args.topic
+    if topic not in HELP_TOPICS:
+        raise CliError("UNKNOWN_TOPIC", f"no help topic {topic!r}; topics: {', '.join(HELP_TOPICS)}", exit=USAGE,
+                       hint="flashtopic help exit-codes")
+    print(HELP_TOPICS[topic], end="")
+    return 0
+
+
+def _version() -> str:
+    from flashtopic import __version__
+
+    return f"flashtopic {__version__}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = Parser(prog="flashtopic", description="Fast GPU topic modeling, prevalence, and keyword tables.",
+               epilog="Exit codes: `flashtopic help exit-codes`.")
+    p.add_argument("--version", action="version", version=_version())
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND", parser_class=Parser)
+    sub.required = True
 
     sub.add_parser("backends", help="list available clustering backends").set_defaults(func=_cmd_backends)
 
@@ -81,8 +111,31 @@ def main(argv=None) -> int:
     c.add_argument("--label-model", default=None, help="OpenRouter model id to LLM-label topics")
     c.set_defaults(func=_cmd_cluster)
 
-    args = p.parse_args(argv)
-    return args.func(args)
+    add_vocab(sub)
+    add_skill(sub)
+
+    h = sub.add_parser("help", help="help topics: exit-codes")
+    h.add_argument("topic", help="exit-codes")
+    h.set_defaults(func=_cmd_help)
+    return p
+
+
+def _wants_json(argv: list[str]) -> bool:
+    return "--json" in argv or "--agent" in argv or os.environ.get("FLASHTOPIC_AGENT", "") not in ("", "0")
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except CliError as e:
+        return emit_error(e, as_json=_wants_json(argv))
+    if args.cmd in ("vocab", "skill"):
+        return run_command(args)
+    try:
+        return args.func(args)
+    except CliError as e:
+        return emit_error(e, as_json=_wants_json(argv))
 
 
 if __name__ == "__main__":

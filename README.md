@@ -35,7 +35,7 @@ python -m spacy download en_core_web_trf  # optional: higher-accuracy NER / lemm
 ```
 
 To pin a release, which a project depending on flashtopic should do, add the tag:
-`flashtopic @ git+https://github.com/upascal/flashtopic@v0.7.0`. If you only need the LLM
+`flashtopic @ git+https://github.com/upascal/flashtopic@v0.8.0`. If you only need the LLM
 gateway or the prevalence estimators, the core install without an extra is enough.
 
 Set `Workspace(spacy_model="en_core_web_trf")` to run the NER + distinctiveness stages
@@ -207,6 +207,231 @@ The pilot runs the classifier on the gold documents only (the SE needs nothing e
 costs ~gold-size input-token calls, and reports whether the classifier-fed regression beats
 both today's membership surrogate and a deterministic-features-only regression. Run
 `python -m flashtopic.prevalence.pilot` for a no-network self-check with `MockClassifier`.
+
+## Keyword vocabularies
+
+`flashtopic.vocab` turns a set of documents into controlled keyword vocabularies (table →
+label → regex) and their shares by any grouping column, such as the model that wrote each answer:
+
+```python
+from flashtopic.config import Workspace
+from flashtopic.vocab import (run_sweep, compile_mentions, compile_vocab, ngram_table, sweep_match,
+                              merge_spellings, draft_vocabulary, save_vocabulary, load_vocabulary,
+                              match_matrix, shares, coverage)
+
+ws = Workspace("runs", corpus_topic='AI answers to "Who invented the telephone?"',
+               entity_categories={"person": "a named individual (Antonio Meucci)", ...},  # your examples
+               entity_roles=("victim", "perpetrator", "other"))
+texts, groups = {doc_id: text, ...}, {doc_id: model, ...}
+
+sweep = run_sweep(texts, ws=ws, cache_path="runs/entities_raw.jsonl")   # LLM, cached by prompt hash
+mentions = compile_mentions(sweep.entities, texts, groups)
+spellings = compile_vocab(mentions)                                    # every spelling, per group
+ngrams = sweep_match(ngram_table(texts, groups), spellings)            # + spread (Cramér's V) by group
+draft = draft_vocabulary(merge_spellings(spellings), tables={"Perpetrators": ["group:perpetrator"]})
+save_vocabulary(draft, "vocab.yaml")                                   # edit by hand, then:
+vocab = load_vocabulary("vocab.yaml")
+X = match_matrix(texts, vocab)                                         # docs × "table: label", 0/1
+print(shares(X, groups))                                               # hits / n / share per group
+print(coverage(vocab, spellings))                                      # sweep spellings no regex catches
+```
+
+- **Sweep** (`vocab.sweep`): an LLM lists every surface spelling of people, organizations,
+  events, sites, places, groups (with an optional role) and key terms, exactly as written. The
+  categories, examples and corpus description come from the `Workspace`, not the prompt.
+- **N-grams** (`vocab.ngrams`): frequent 1–4-grams with their spread across groups, and
+  `distinctive_by_group` (the `terms.py` log-odds scorer, one-vs-rest per group). `run_tag`
+  has an LLM mark which n-grams deserve a keyword.
+- **Draft** (`vocab.draft`): `merge_spellings` merges spellings by fold key, the LLM's canonical
+  name and `aliases.py`; `draft_regex` proposes one pattern per name (dash/space-tolerant,
+  diacritic classes, `s?` plurals, case-sensitive short acronyms) for a human to edit.
+- **Phrase labels** (`draft_phrase_labels`): figures, framing moves and key terms that the
+  n-gram tagger marked as keywords become labels too; numbers are guarded so "1.5 million" is
+  never read as "5 million" and thousands commas are optional.
+- **Review** (`vocab.review`): the drafter never sees the research question, so it can't merge
+  names that count as one thing or write labels for what documents *claim*. `run_review` gives
+  an LLM the question, an optional table plan, the draft, the tagged n-grams, the coverage
+  misses, the lint warnings and optionally an earlier vocabulary as a style reference, with
+  `REVIEW_RULES`. Those rules come from building vocabularies by hand: content
+  words over stock phrases, merge only what the question treats as one thing, no generic bare
+  words, claims as subject + verb stem within a sentence, guarded figures, and "opens with" for
+  labels every document matches. Pass `rules=` to change them. Regexes that don't compile are
+  dropped and reported, and responses are cached by prompt hash.
+- **Keyword-findable or not**: the method only counts what a pattern can find, so the review
+  judges each claim or concept the question asks about.
+  - Findable: it gets a label.
+  - Partly findable (common phrasings, but not paraphrase or who holds the view): it keeps a
+    label marked `findable: partial`, whose count is a lower bound.
+  - Only recognisable by reading (stance, arguments across sentences, too many paraphrases):
+    it gets no regex. It goes in `ReviewResult.not_findable` with the reason, for a codebook
+    and an LLM judge (`flashtopic.prevalence`) to count instead.
+- **Checks** (`vocab.checks`), which need no gold labels: `lint_vocabulary` flags labels with
+  no hits, labels that match nearly every document, bare-word alternatives doing most of the
+  matching, and duplicate labels. `label_examples` shows matches in context. `misses` shows
+  documents a looser cue finds that a label doesn't, and `context_words` lists the words next
+  to a pattern. Read these before trusting a label, and run the review again if they show problems.
+  The lint also checks how each pattern matches: `inside_word` (it cuts into longer words:
+  "convict" in "convicted", "ally" in "officially"), `open_end` (a short word with no `\b` before
+  it), `wide_window` (a `[^.]{0,60}` gap that spans clauses), `range_end` ("17 million" matched
+  inside "11 to 17 million") and `undercount` (missed answers with all of an alternative's words
+  close together). `run_plan` writes these to `audit.csv`.
+- **File format**: YAML or JSON, `tables: {Table: {covers: [...], labels: {Label: regex | {regex, scope: first_sentence}}}}`.
+- **Regression examples**: a label (or a plan's hand-written `regex:` entry) may list
+  `must_match` / `must_not_match` texts. `check_examples(vocab)` reports the ones that fail,
+  `run_plan` puts them at the top of `audit.csv`, and `assert_examples(load_vocabulary(...))`
+  is a one-line pytest check for a project's own vocabulary files.
+- **Stance, not mention**: a label may have a `cue` regex that must match in the same sentence
+  (or `within: clause`) as the label's own match, e.g. a country counted under "Recognized by"
+  only when "recogni[sz]" is near it. The lint flags labels without a cue in stance tables
+  (`stance_tables=`; `run_plan` passes the plan's claims axes) as `no_cue`.
+- **Precision** (`vocab.precision`): `precision_sample(texts, vocab)` draws random matches per
+  label, each in its sentence with the match in «» (`run_plan` writes `precision_sample.csv`).
+  `run_judge_precision(sample, vocab, model=..., backend="api")` has an LLM say whether each
+  match is what the label means (silver labels, cached; cost reported), and
+  `precision_summary` gives yes / no / unsure and precision per label. `backend="claude-cli"`
+  runs the same prompt through the `claude` command line in headless mode (`claude -p --model
+  haiku --output-format json`) instead of an API key.
+- **Shared concepts**: `load_concepts("concepts.yaml")` reads one pattern per concept (with
+  aliases and examples); `apply_concepts(vocab, concepts)` or `run_plan(..., concepts=...)` gives
+  every label named after a concept that pattern, so a name is counted the same way in every
+  vocabulary. `consistency_report({"a": va, "b": vb}, concepts=...)` lists same-name labels whose
+  patterns differ. The concept list belongs to the project, not the package.
+- **Prevalence hook** (`vocab.prevalence`): a keyword column is a cheap surrogate `f`.
+  `keyword_design` draws a stratified gold sample, oversampling hits and near-misses (non-hits
+  that hit other labels in the table). Label it with `prevalence.run_judge` or by hand.
+  `keyword_prevalence` then gives PPI-debiased shares with CIs, overall and per group.
+  `keyword_features` adds keyword hits to the cross-fitted surrogate regression.
+- **Reports** (`vocab.report`, `pip install flashtopic[report]`): family → number → size model
+  ordering, equal-weight pooled shares with bootstrap CIs and their change between pools, and plotly
+  heatmaps (`write_figure` retries kaleido and falls back to HTML).
+
+Checked against a hand-built vocabulary on two answer sets, the per-model shares match the
+hand-built tables exactly (1,155 and 1,276 cells). The script that runs that check lives with the
+project that owns the data, not here.
+
+### From a table plan (no hand loop)
+
+The tables show how answers vary and where they agree; they are not answers to the prompt. For
+many prompts at once, decide the tables first, then build the regexes by rule:
+
+```python
+from flashtopic.vocab import (bundle, name_variation, phrase_variation, run_propose_plan, save_plan,
+                              load_plan, vocab_from_plan, tighten, sweep_agreement)
+
+texts, prompt_of = bundle({"breakfast": texts_a, "lunch": texts_b})    # optional: share one plan
+nv = name_variation(merged, mentions, groups, prompts=prompt_of)       # spread of each sweep name
+pv = phrase_variation(texts, tags, groups, prompts=prompt_of)          # spread of each tagged phrase
+plan, cost = run_propose_plan(prompts, nv, pv, cache_path="runs/plan_calls.jsonl")  # one LLM call
+save_plan(plan, "plan.yaml")                     # glance, edit or overwrite; later runs reuse the file
+vocab, sources = vocab_from_plan(load_plan("plan.yaml"), merged, mentions=mentions)
+vocab, log = tighten(texts, vocab, sources, mentions, merged)          # drop ambiguous single words
+print(sweep_agreement(texts, vocab, sources, mentions, merged))        # recall / precision per label
+```
+
+- **Variation**: for every merged sweep name and tagged phrase, the share of answers, the spread
+  across models (Cramér's V) and, for a bundle, across prompts, with the highest and lowest model.
+- **Plan** (`vocab.plan`): one LLM call sees the prompts, the highest-spread and near-universal
+  items per category and a few answers, and proposes 4–8 axes plus a "Common ground" list. Each
+  axis has a kind (names, figures, terms, framing, claims), a method (`regex`; `partial`, a lower
+  bound; `judge`, for stance or endorsement that needs a codebook), one sentence on what varies and
+  the figures behind it. Names axes list sweep categories (`covers`, with `category:role`) and
+  optional `include` / `exclude`; phrase axes list the phrases to count. The YAML file is the
+  plan: edit it and the next run uses it as it is.
+- **Regexes by rule**: a names label's regex comes from all the spellings the sweep found for
+  that name, so it finds every sweep spelling. `tighten` then compares each single-word
+  alternative's hits with the answers where the sweep found the name: a word that mostly matches
+  elsewhere (`army` in "Russian army") is dropped if recall holds, else flagged `needs_context`.
+  Multi-word alternatives are only flagged (`check`), since the sweep misses some mentions.
+  `sweep_agreement` reports recall and precision (a lower bound) per label.
+- **Figures**: one label per number however it is written (`figure_key`): `6 million`, `six
+  million` and `6,000,000` are one label, and `11 17 million`, `11–17 million` and `11 million to
+  17 million` one range, named `11 to 17 million`. A point figure does not count as the end of a
+  range (`17 million` does not match "11 to 17 million"), and a phrase that is a figure plus
+  words (`estimated 200,000 to 500,000`) is not a label of its own.
+- **Same thing, different words** (`merge_same`): labels in a table that differ only in spelling,
+  accents, case or a plural `s` (`Kraków`/`Krakow`, `cell phone`/`cell phones`) are merged
+  without asking. Synonyms (`Cell phone`/`Mobile phone`, `UN`/`United Nations`) are merged from the
+  plan's `same` groups, which one small LLM call proposes the first time (`propose_same`, about
+  $0.01; figures tables are left out) and saves to plan.yaml for editing. The merged label keeps
+  the first name and matches any of the merged labels' alternatives.
+
+### End to end: `run_plan`, `curate`, `site`
+
+`run_plan` does all of the above for one or more prompts and writes the files to a folder:
+
+```python
+from flashtopic.vocab import PromptData, curate, per_model_sample, run_plan, site, sweep_and_tag
+
+data = curate(df, rules=[{"reason": "trial run", "day": "2026-01-15"}], first_n=100)  # which answers count
+print(data.manifest)                   # per group: kept, first/last date, dropped per reason; data.warnings
+texts, groups, sample = per_model_sample(rows, per_model=100, sample_per_model=40)  # sweep a sample, count all
+ents, tags, cost = sweep_and_tag(sample, groups, corpus_topic='AI answers to "{prompt}"',
+                                 model="...", cache_dir="out/")      # LLM, cached by prompt hash
+run = run_plan([PromptData("q1", prompt, texts, groups, ents, tags)], "out/",
+               families=[("GPT", "OpenAI"), ("Claude", "Claude")], plan_model="...")
+# out/: plan.yaml (edit it; the next run uses it as it stands), vocab.yaml, kw_tables.csv, label_checks.csv, ...
+site.build([site.question_data("out/", "q1", answers)], "out/site", title="...", intro="...",
+           families=[("GPT", "OpenAI"), ("Claude", "Claude")])  # index.html + data.json
+```
+
+- **`curate`**: rules (`before`, `after`, `day`, `model`, `rerun_since`) drop rows in order, then
+  each group keeps its first `first_n`. It warns when a rule drops a whole batch from one group on
+  one day, unless the rule says `expected: true`.
+- **`run_plan`** proposes a plan once (one call, about $0.10 with a large model), then reuses
+  `plan.yaml`; with an existing plan it costs nothing. Figures labels that match no answer are dropped.
+- **`site`** and **`report.heatmap_svg`** turn the tables into a static page and SVG heatmaps.
+  Group families (column order and colours) are always passed in by the caller.
+
+`examples/vocab_offline.py` runs all of it offline on eight made-up breakfast answers, with a
+hand-written sweep, tags and plan, so no LLM is called. Project code (data pulls, which questions,
+model lists, filled-in prompts, runs) belongs in the project that uses flashtopic, not here.
+
+### From the command line: `flashtopic vocab`
+
+A project folder's `flashtopic.yaml` names the runs (answers and output folder) and the settings
+they share; `flashtopic vocab init --data docs.jsonl` writes a starter one. Then:
+
+```bash
+flashtopic vocab status                      # stages, gates, spend, and the next command
+flashtopic vocab run q1 --yes                # curate → sweep → plan, then stop at the plan gate (exit 3)
+flashtopic vocab approve plan q1 --confirm 3fa9c2e1   # after reading plan.yaml (hash from `status`)
+flashtopic vocab run q1 --yes                # build → judge, then stop at the tables gate
+flashtopic vocab check q1                    # failing examples, lints, low precision (exit 4 on failures)
+flashtopic vocab show q1 --label 'Foods named: Oatmeal'
+flashtopic vocab approve tables q1 --confirm 0b7d1e44
+flashtopic vocab site
+```
+
+- **Money.** `sweep`, `plan` and `judge` (api backend) cost money: `--dry-run` shows the uncached
+  work and an estimate, they need `--yes` when there is no terminal, and they refuse past the
+  run's `budget` (exit 5) unless `--budget N` is passed. Every other command is free; `build`
+  never calls an LLM.
+- **Gates.** `approve` records the hash of the files as they are, so an edit after approval needs
+  a new approval. The plan gate covers the plan's design (axes, what they cover, `same`), not
+  the hand-written `regex:` fixes: those can change between builds, and the tables gate approves
+  their effect (`diff` lists any label a fix added). Agents should stop at a gate and let a
+  person approve.
+- **State.** Each run's `state.json` records which stages ran with which inputs; a changed input
+  marks every later stage stale, and a rerun of an up-to-date stage does nothing. `build` keeps
+  the previous outputs in `.history/<n>/` for `diff`.
+- **Scripts and agents.** `--json` prints one JSON object on stdout; progress and errors go to
+  stderr. `--agent` (or `FLASHTOPIC_AGENT=1`) means `--json --no-input`, with errors as
+  `{"error": {"code", "message", "retryable", "hint"}}`. Exit codes: `flashtopic help exit-codes`
+  (0 ok, 1 failure, 2 usage, 3 gate, 4 check failed, 5 budget, 75 retry, 78 bad config).
+- **Settings** resolve flags, then `FLASHTOPIC_*` variables (`FLASHTOPIC_SWEEP__MODEL=...`), then
+  the run's entry, then `defaults`. `key_env` names the variable that holds the API key; the key
+  itself stays in `.env`.
+- **Agent skills.** `flashtopic skill install` copies the skills that ship with this version
+  into `.claude/skills/`: `flashtopic-vocab` (the workflow and its two stops),
+  `flashtopic-vocab-fix` (fixing failed checks in `plan.yaml`, with an example per fix) and
+  `flashtopic-vocab-plan-review` (reviewing a proposed plan). Rerun it after upgrading; a copy
+  you edited is left alone unless you pass `--force`. `flashtopic skill list` shows them.
+
+## Project data stays out
+
+This repository holds library code only: no corpora, model answers, labels, caches or
+project-specific scripts. `scripts/check_no_project_data.py` enforces it in CI and as a pre-commit
+hook (`git config core.hooksPath .githooks`, which `scripts/dev-setup.sh` sets).
 
 ## Backends
 

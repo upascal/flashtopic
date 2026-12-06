@@ -117,11 +117,11 @@ def test_labels_do_not_cross_blocks():
 
 def test_gpe_loc_share_a_block():
     stats = _stats(
-        [_ent("Auschwitz", "GPE")],
-        [_ent("Auschwitz", "GPE")],
-        [_ent("Auschwitsz", "LOC")],  # typo tagged LOC
+        [_ent("Barcelona", "GPE")],
+        [_ent("Barcelona", "GPE")],
+        [_ent("Barcelonna", "LOC")],  # typo tagged LOC
     )
-    assert build_alias_map(stats) == {"auschwitsz": "auschwitz"}
+    assert build_alias_map(stats) == {"barcelonna": "barcelona"}
 
 
 def test_canonical_prefers_more_tokens_then_df():

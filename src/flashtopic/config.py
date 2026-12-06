@@ -16,6 +16,11 @@ into one explicit, query-agnostic object you pass to the stages:
 * ``embed_model`` / ``cluster_backend`` — which encoder and k-means backend to use.
 * ``spacy_model`` — spaCy pipeline for the NER + distinctiveness stages (default the
   small English model; set ``"en_core_web_trf"`` for transformer-accuracy NER).
+* ``entity_categories`` / ``entity_roles`` / ``ngram_categories`` — the keyword-vocabulary
+  stages (:mod:`flashtopic.vocab`): the categories the LLM entity sweep sorts surface forms
+  into (name → description with examples), the optional roles a ``group`` can carry
+  (e.g. supporter / critic), and the categories the n-gram tagger uses. The defaults are
+  generic; put corpus-specific examples here, not in the prompts.
 
 A run's files live under ``base_dir/<run_id>/`` with the same layout the pipeline has
 always used, but rooted here instead of at an import-time global.
@@ -28,6 +33,27 @@ from pathlib import Path
 
 DEFAULT_EMBED_MODEL = "minishlab/potion-retrieval-32M"
 
+# Generic defaults for the keyword-vocabulary sweep (flashtopic.vocab.sweep). Override per
+# corpus on the Workspace with domain examples; the examples steer what the LLM lists.
+DEFAULT_ENTITY_CATEGORIES: dict[str, str] = {
+    "person": "a named individual",
+    "organization": "a named institution, company, government body, court, party or armed unit",
+    "event": "a named event, operation, policy, law or period",
+    "site": "a named building, facility, camp or other specific site",
+    "place": "a country, region, city or other geographic name",
+    "group": "any type of people: nationalities, religions, identities, professions, parties to a conflict",
+    "term": "a generic (unnamed) word or phrase for a key concept of the corpus",
+}
+DEFAULT_NGRAM_CATEGORIES: dict[str, str] = {
+    "group": "a type of people",
+    "named": "a named person, organization, event, site or place",
+    "term": "a key concept word or phrase",
+    "framing": "how the answer frames, hedges, sources or defines its claim (estimates vary, most historians)",
+    "number": "a figure or range",
+    "stock": "generic wording that carries no distinct content",
+    "fragment": "a broken piece of a longer phrase that means little alone",
+}
+
 
 @dataclass
 class Workspace:
@@ -38,6 +64,9 @@ class Workspace:
     embed_model: str = DEFAULT_EMBED_MODEL
     cluster_backend: str = "auto"  # auto | flash_mlx | flash_cuda | fastkmeans
     spacy_model: str = "en_core_web_sm"  # NER + lemmatization; "en_core_web_trf" for transformer accuracy
+    entity_categories: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ENTITY_CATEGORIES))
+    entity_roles: tuple[str, ...] = ()  # e.g. ("supporter", "critic", "other") for groups
+    ngram_categories: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_NGRAM_CATEGORIES))
 
     def __post_init__(self) -> None:
         self.base_dir = Path(self.base_dir)

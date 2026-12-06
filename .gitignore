@@ -19,6 +19,8 @@ cache/
 runs/
 data/
 .env
+# terms the data guard and hygiene test reject and hygiene test; local only (see scripts/check_no_project_data.py)
+.blocked-terms
 
 # OS / editor
 .DS_Store

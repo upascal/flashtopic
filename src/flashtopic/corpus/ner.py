@@ -153,7 +153,7 @@ _STRAY_MARKUP = re.compile(r"[*`#]+")
 _LIST_SEP = re.compile(r"\s+[-–—]\s+")
 # Leading list markers: bullets, "1." / "1)" and lettered "A." / "b)" enumerators.
 _LEAD_MARKER = re.compile(r"^\s*(?:[-*•·▪◦–—]+|\d+[.)]|[A-Za-z][.)])\s+")
-# Same enumerator shape at the START of an entity span ("B. Auschwitz") — stripped
+# Same enumerator shape at the START of an entity span ("B. Paris") — stripped
 # for non-PERSON labels only (a leading "J. " on a PERSON is a real initial).
 _LEAD_ENUM = re.compile(r"^[A-Za-z][.)]\s+")
 

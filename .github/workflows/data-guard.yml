@@ -1,0 +1,18 @@
+name: data-guard
+
+on:
+  pull_request:
+  push:
+    branches: [main, public-prep]
+
+jobs:
+  no-project-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/check_no_project_data.py
+        env:
+          BLOCKED_TERMS: ${{ vars.BLOCKED_TERMS }}  # repository variable; the names stay out of the repo

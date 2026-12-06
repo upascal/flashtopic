@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flashtopic"
-version = "0.7.0"
+version = "0.8.0"
 description = "Fast GPU topic modeling + debiased prevalence scoring for large text corpora"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,7 @@ dependencies = [
     "openai>=1.0",         # OpenRouter-compatible client
     "pydantic>=2.0",
     "python-dotenv>=1.0",
+    "pyyaml>=6.0",         # keyword vocabularies as editable YAML (flashtopic.vocab)
 ]
 
 [project.optional-dependencies]
@@ -35,6 +36,7 @@ st = ["sentence-transformers>=3"]                          # transformer embedde
 cpu = ["fastkmeans"]                                       # portable torch fallback (runs anywhere torch does)
 trf = ["spacy[transformers]"]                              # transformer NER runtime; also `python -m spacy download en_core_web_trf`
 duckdb = ["duckdb>=1.0"]                                   # optional DuckDBStore (FLOAT[] + list_cosine_similarity)
+report = ["plotly>=5", "kaleido>=0.2"]                     # flashtopic.vocab.report heatmaps (kaleido needs Chrome for PNG)
 dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [project.scripts]

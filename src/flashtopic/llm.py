@@ -67,10 +67,16 @@ def configure_concurrency(limit: int) -> None:
     _semaphore_limit, _semaphore = limit, None
 
 
+_semaphore_loop = None
+
+
 def _get_semaphore() -> asyncio.Semaphore:
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(_semaphore_limit)
+    """The in-flight cap for the running event loop (a new one per loop, so a script can make
+    several ``asyncio.run`` calls)."""
+    global _semaphore, _semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore_loop is not loop:
+        _semaphore, _semaphore_loop = asyncio.Semaphore(_semaphore_limit), loop
     return _semaphore
 
 
@@ -168,6 +174,30 @@ _TRUNCATION_GROWTH = 4
 _TRUNCATION_CAP = 16000
 
 
+def _grown(max_tokens: int) -> int | None:
+    """The larger budget to retry a cut-off response with, or None if the cap leaves no room."""
+    new = min(max_tokens * _TRUNCATION_GROWTH, _TRUNCATION_CAP)
+    return new if new > max_tokens else None
+
+
+@dataclass
+class _Spent:
+    """Tokens and cost of earlier attempts in one call, so the result reports all of it."""
+    cost: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def add(self, in_tok: int, out_tok: int, cost: float) -> None:
+        self.input_tokens += in_tok
+        self.output_tokens += out_tok
+        self.cost += cost
+
+    def result(self, text: str, model: str, error: str | None = None,
+               max_tokens: int | None = None, truncated: bool = False) -> "LLMResult":
+        return LLMResult(text, model, self.input_tokens, self.output_tokens, self.cost,
+                         error, max_tokens, truncated)
+
+
 def _cut_off(resp: Any) -> bool:
     try:
         return resp.choices[0].finish_reason == "length"
@@ -177,12 +207,15 @@ def _cut_off(resp: Any) -> bool:
 
 async def _create(client: AsyncOpenAI, model: str, system_prompt: str, user_prompt: str, *,
                   temperature: float, max_tokens: int, reasoning: dict | None,
-                  response_format: dict | None = None) -> Any:
+                  response_format: dict | None = None, extra_body: dict | None = None) -> Any:
     kw: dict[str, Any] = {}
     if response_format is not None:
         kw["response_format"] = response_format
+    body = dict(extra_body or {})
     if reasoning is not None:  # OpenRouter's unified field, e.g. {"enabled": False} or {"effort": "low"}
-        kw["extra_body"] = {"reasoning": reasoning}
+        body["reasoning"] = reasoning
+    if body:
+        kw["extra_body"] = body
     return await client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system_prompt},
@@ -202,40 +235,47 @@ async def call_llm_text(
     max_tokens: int = 2000,
     max_attempts: int = 6,
     reasoning: dict | None = None,
+    extra_body: dict | None = None,
 ) -> LLMResult:
     """One LLM call returning raw text; retries on transient errors.
 
     ``reasoning`` is passed through as OpenRouter's ``reasoning`` field; None leaves the
-    model's default. A response cut off at ``max_tokens`` is retried once with more room;
-    if that is cut off too, the partial text comes back with ``truncated=True``.
+    model's default. ``extra_body`` adds other fields to the request body (e.g. OpenRouter's
+    ``provider`` routing); a ``reasoning`` argument wins over one inside it. A response cut
+    off at ``max_tokens`` is retried once with more room (not when ``max_tokens`` is already
+    at the cap); if that is cut off too, the partial text comes back with ``truncated=True``.
+    Tokens and cost cover every attempt the call paid for, not only the last.
     """
     client, sem = get_client(), _get_semaphore()
     last_err: Exception | None = None
     grown = False
+    spent = _Spent()
     for attempt in range(max_attempts):
         try:
             async with sem:
                 resp = await _create(client, model, system_prompt, user_prompt,
                                      temperature=temperature, max_tokens=max_tokens,
-                                     reasoning=reasoning)
+                                     reasoning=reasoning, extra_body=extra_body)
             text = (resp.choices[0].message.content or "").strip()
             usage = getattr(resp, "usage", None)
             in_tok = getattr(usage, "prompt_tokens", 0) if usage else 0
             out_tok = getattr(usage, "completion_tokens", 0) if usage else 0
             cost = _response_cost(model, resp, in_tok, out_tok)
             record_usage(model, in_tok, out_tok, cost, ok=bool(text))
+            spent.add(in_tok, out_tok, cost)
             cut = _cut_off(resp)
-            if cut and not grown and attempt < max_attempts - 1:
-                max_tokens, grown = min(max_tokens * _TRUNCATION_GROWTH, _TRUNCATION_CAP), True
+            bigger = _grown(max_tokens) if cut and not grown and attempt < max_attempts - 1 else None
+            if bigger:
+                max_tokens, grown = bigger, True
                 continue
             if not text:
                 if attempt < max_attempts - 1 and not cut:
                     await asyncio.sleep(_backoff(attempt))
                     continue
-                return LLMResult("", model, in_tok, out_tok, cost,
-                                 f"truncated at max_tokens={max_tokens}" if cut else "empty_response",
-                                 max_tokens, cut)
-            return LLMResult(text, model, in_tok, out_tok, cost, None, max_tokens, cut)
+                return spent.result("", model,
+                                    f"truncated at max_tokens={max_tokens}" if cut else "empty_response",
+                                    max_tokens, cut)
+            return spent.result(text, model, None, max_tokens, cut)
         except (openai.RateLimitError, openai.APIConnectionError, openai.APITimeoutError) as e:
             last_err = e
             if attempt < max_attempts - 1:
@@ -245,8 +285,28 @@ async def call_llm_text(
             last_err = e
             break
     record_usage(model, ok=False)
-    return LLMResult("", model, 0, 0, 0.0,
-                     f"llm_call_failed: {str(last_err)[:200]}" if last_err else "unknown")
+    return spent.result("", model, failure_message(last_err))
+
+
+# Failures worth retrying later: the call itself was fine, the service or network was not.
+TRANSIENT_ERRORS = (openai.RateLimitError, openai.APIConnectionError, openai.APITimeoutError,
+                    openai.InternalServerError)
+TRANSIENT_MARK = "llm_call_failed: transient "
+
+
+def failure_message(err: BaseException | None) -> str:
+    """The ``error`` text of a failed call: ``llm_call_failed: transient <Type>: ...`` when a
+    later retry may succeed (rate limit, network, timeout, 5xx), else ``llm_call_failed: ...``."""
+    if err is None:
+        return "unknown"
+    kind = f"transient {type(err).__name__}: " if isinstance(err, TRANSIENT_ERRORS) else ""
+    return f"llm_call_failed: {kind}{str(err)[:200]}"
+
+
+def is_transient(error: str | None) -> bool:
+    """Whether an ``error`` text (from a result, or quoted inside a longer message) says a later
+    retry may succeed. Validation failures, bad requests and auth errors are not transient."""
+    return bool(error) and TRANSIENT_MARK in error
 
 
 async def call_llm_structured(
@@ -264,8 +324,9 @@ async def call_llm_structured(
 
     ``reasoning`` is passed through as OpenRouter's ``reasoning`` field; None leaves the
     model's default (which for some models spends output tokens before the JSON). A response
-    cut off at ``max_tokens`` is retried once with more room; if that is cut off too, the call
-    stops there (``error`` says so) rather than paying for identical retries.
+    cut off at ``max_tokens`` is retried once with more room (not when ``max_tokens`` is already
+    at the cap); if that is cut off too, the call stops there (``error`` says so) rather than
+    paying for identical retries. Tokens and cost cover every attempt the call paid for.
 
     NOTE: keep response models free of numeric ``ge``/``le`` constraints — some
     providers reject ``minimum``/``maximum`` on number types in structured output.
@@ -277,6 +338,7 @@ async def call_llm_structured(
     }
     last_err: Exception | None = None
     grown = False
+    spent = _Spent()
     for attempt in range(max_attempts):
         try:
             async with sem:
@@ -289,11 +351,13 @@ async def call_llm_structured(
             out_tok = getattr(usage, "completion_tokens", 0) if usage else 0
             cost = _response_cost(model, resp, in_tok, out_tok)
             record_usage(model, in_tok, out_tok, cost, ok=bool(text))
+            spent.add(in_tok, out_tok, cost)
             cut = _cut_off(resp)
-            raw = LLMResult(text, model, in_tok, out_tok, cost, None, max_tokens, cut)
+            raw = spent.result(text, model, None, max_tokens, cut)
             if cut:
-                if not grown and attempt < max_attempts - 1:
-                    max_tokens, grown = min(max_tokens * _TRUNCATION_GROWTH, _TRUNCATION_CAP), True
+                bigger = _grown(max_tokens) if not grown and attempt < max_attempts - 1 else None
+                if bigger:
+                    max_tokens, grown = bigger, True
                     continue
                 raw.error = f"truncated at max_tokens={max_tokens}"
                 return None, raw
@@ -321,8 +385,7 @@ async def call_llm_structured(
             last_err = e
             break
     record_usage(model, ok=False)
-    return None, LLMResult("", model, 0, 0, 0.0,
-                           f"llm_call_failed: {str(last_err)[:200]}" if last_err else "unknown")
+    return None, spent.result("", model, failure_message(last_err))
 
 
 def parse_json_from_text(text: str) -> Any:

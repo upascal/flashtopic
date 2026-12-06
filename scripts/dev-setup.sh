@@ -15,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 EXTRA="${1:-mlx}"
+git config core.hooksPath .githooks              # refuse project data at commit time
 uv venv --python 3.12 2>/dev/null || true
 uv pip install -e ".[${EXTRA},dev]"
 uv run python -m spacy download en_core_web_sm
