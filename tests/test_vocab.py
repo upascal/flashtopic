@@ -1026,6 +1026,30 @@ def test_plan_regex_overrides_and_adds_labels(tmp_path):
     assert v[f"T: {name}"].regex == r"\bzzz\b" and v["T: Extra"].pattern.search("an extra word")
 
 
+def test_plan_regex_marks_one_label_partial(tmp_path):
+    from flashtopic.vocab import Axis, Plan, load_plan, save_plan, vocab_from_plan
+
+    mentions, merged = _mentions_merged()
+    ax = Axis("T", "terms", include=[], regex={
+        "Rain": r"\brain(?:s|ed)?\b",
+        "Heavy rain": {"regex": r"\bheavy\W+rain", "findable": "partial",
+                       "must_match": ["heavy rain fell"]}})
+    plan = load_plan(save_plan(Plan(prompts=["p"], axes=[ax]), tmp_path / "p.yaml"))
+    assert plan.axes[0].regex["Heavy rain"]["findable"] == "partial"
+    v, _ = vocab_from_plan(plan, merged, mentions=mentions, min_docs=1)
+    assert v["T: Heavy rain"].findable == "partial" and v["T: Rain"].findable == "yes"
+    assert v["T: Heavy rain"].must_match == ["heavy rain fell"]
+
+
+def test_plan_regex_rejects_unknown_findable(tmp_path):
+    from flashtopic.vocab import Axis, Plan, vocab_from_plan
+
+    mentions, merged = _mentions_merged()
+    ax = Axis("T", "terms", regex={"X": {"regex": r"\bx\b", "findable": "maybe"}})
+    with pytest.raises(ValueError, match="findable must be one of"):
+        vocab_from_plan(Plan(prompts=["p"], axes=[ax]), merged, mentions=mentions, min_docs=1)
+
+
 def test_axis_name_with_colon_is_made_safe():
     from flashtopic.vocab import Axis
 

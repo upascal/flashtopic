@@ -38,7 +38,7 @@ from flashtopic import llm
 from flashtopic.vocab.draft import _covers, draft_regex, figure_key, figure_name, figure_regex, name_table, phrase_regex
 from flashtopic.vocab.ngrams import spread
 from flashtopic.vocab.sweep import fold
-from flashtopic.vocab.vocabulary import Table, Vocabulary
+from flashtopic.vocab.vocabulary import FINDABLE, Table, Vocabulary
 
 DEFAULT_PLAN_MODEL = "anthropic/claude-sonnet-5.5"
 KINDS = ("names", "figures", "terms", "framing", "claims")
@@ -207,6 +207,8 @@ def _regex_entry(v) -> str | dict:
         for k in ("cue", "within"):
             if v.get(k):
                 out[k] = str(v[k])
+        if v.get("findable") and str(v["findable"]) != "yes":
+            out["findable"] = str(v["findable"])
         return out
     return str(v)
 
@@ -277,7 +279,8 @@ Edit freely, then rerun: an existing plan file is used as it is (pass --replan f
            (e.g. Apple: '\\bapples?\\b(?!\\s+inc)'), or → {regex, must_match: [...], must_not_match: [...]}
            with short texts the pattern must or must not find (checked on every run, in audit.csv),
            and optionally cue: a regex that must match in the same sentence (within: clause for
-           the same clause), to count a stance rather than a mention
+           the same clause), to count a stance rather than a mention, and optionally findable:
+           partial to mark this one label a lower bound in a regex table
   same:    groups of labels that are one thing in different words, merged into the first
            (e.g. [Cell phone, Mobile phone]); spelling, accent and plural variants merge without being listed
 """
@@ -645,6 +648,10 @@ def vocab_from_plan(
             t.labels[name].must_not_match = list(spec.get("must_not_match") or [])
             t.labels[name].cue, t.labels[name]._cue_rx = str(spec.get("cue", "") or ""), None
             t.labels[name].within = str(spec.get("within", "sentence") or "sentence")
+            if spec.get("findable"):
+                if spec["findable"] not in FINDABLE:
+                    raise ValueError(f"{a.name}: {name}: findable must be one of {FINDABLE}, not {spec['findable']!r}")
+                t.labels[name].findable = spec["findable"]
         if not v.tables[a.name].labels:
             v.tables.pop(a.name)
     if plan.agreement:
