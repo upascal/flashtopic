@@ -63,20 +63,29 @@ def question_data(run_dir: str | Path, slug: str, answers: pd.DataFrame, *, grou
 
 def render(*, title: str, intro: str = "", sections: Sequence[tuple[str, str]] = (),
            families: Sequence[tuple[str, str]] = (), n_questions: int = 4, group: str = "model",
-           groups: str = "models") -> str:
+           groups: str = "models", pages: Sequence[tuple[str, str]] = (), pages_label: str = "Columns") -> str:
     """The page's HTML. ``sections``: ``[(heading, html body)]`` notes under the table (bodies are
     inserted as given: pass escaped text or trusted markup). ``families``: ``[(name prefix,
-    label)]``; columns whose name starts with a prefix get that family's colour."""
+    label)]``; columns whose name starts with a prefix get that family's colour. ``pages``:
+    ``[(label, href)]`` sibling pages of the same tables (e.g. by model, by question), shown as a
+    ``pages_label`` dropdown beside the row order; the entry with an empty href is this page.
+    Choosing another opens it with the same table and question (the address's #part)."""
     light = " ".join(f"--f{i}:{PALETTE[i % len(PALETTE)][0]};" for i in range(len(families)))
     dark = " ".join(f"--f{i}:{PALETTE[i % len(PALETTE)][1]};" for i in range(len(families)))
     legend = "".join(f'<span style="--c:var(--f{i})">{html.escape(lab)}</span>' for i, (_, lab) in enumerate(families))
     fams = json.dumps([[p, f"f{i}"] for i, (p, _) in enumerate(families)], ensure_ascii=False).replace("</", "<\\/")
     secs = "\n".join(f"    <section>\n      <h3>{html.escape(h)}</h3>\n      {b}\n    </section>" for h, b in sections)
+    pager = ""
+    if pages:
+        opts = "".join(f'<option value="{html.escape(href)}"{" selected" if not href else ""}>{html.escape(lab)}</option>'
+                       for lab, href in pages)
+        pager = (f'<label class="ctrl" for="pages">{html.escape(pages_label)}\n'
+                 f'      <select id="pages">{opts}</select>\n    </label>\n    ')
     out = TEMPLATE
     for k, v in {"{{TITLE}}": html.escape(title), "{{INTRO}}": html.escape(intro), "{{FAM_LIGHT}}": light,
                  "{{FAM_DARK}}": dark, "{{FAM_LEGEND}}": legend, "{{FAMS_JS}}": fams, "{{SECTIONS}}": secs,
                  "{{QCOLS}}": str(max(1, min(n_questions, 4))), "{{GROUPS}}": html.escape(groups),
-                 "{{GROUP}}": html.escape(group)}.items():
+                 "{{GROUP}}": html.escape(group), "{{PAGES}}": pager}.items():
         out = out.replace(k, v)
     return out
 
@@ -195,7 +204,7 @@ tr.pat span{font-size:11.5px;color:var(--muted)}
       <div class="badges" id="tbadges"></div>
     </div>
     <div class="ctrls">
-    <label class="ctrl" for="pat"><input type="checkbox" id="pat"> Show patterns</label>
+    {{PAGES}}<label class="ctrl" for="pat"><input type="checkbox" id="pat"> Show patterns</label>
     <label class="ctrl" for="order">Order rows
       <select id="order">
         <option value="all">by share, all {{GROUPS}}</option>
@@ -352,6 +361,7 @@ document.addEventListener("pointermove",e=>{ if(tip.hidden) return; const x=Math
 document.addEventListener("pointerleave",()=>tip.hidden=true);
 $("pat").onchange=e=>{ state.pat=e.target.checked; render(); };
 $("order").onchange=e=>{ state.order=e.target.value; state.by=null; render(); };
+if($("pages")) $("pages").onchange=e=>{ if(e.target.value) location.href=e.target.value+location.hash; };
 addEventListener("hashchange",()=>{ readHash(); render(); });
 fetch("data.json").then(r=>{ if(!r.ok) throw new Error(r.status); return r.json(); })
   .then(d=>{ DATA=d; state.q=DATA[0].slug; readHash(); render(); })

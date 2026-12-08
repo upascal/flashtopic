@@ -1249,3 +1249,18 @@ def test_union_vocabularies_merges_same_name_across_vocabularies():
     v, origin = union_vocabularies({"a": a, "b": b})
     lab = v["People: Iris Calder"]
     assert lab.regex == r"\bcalder\b|iris calder" and origin[lab.key] == ["a", "b"]
+
+
+def test_site_render_pages_dropdown():
+    """``pages`` adds a dropdown of sibling pages; this page (empty href) is selected, labels and
+    hrefs are escaped, and without ``pages`` the page has no dropdown."""
+    from flashtopic.vocab.site import render
+
+    page = render(title="Fruit tables", pages=[("by shop", ""), ("by <season>", "by_season/")],
+                  pages_label="Columns")
+    assert '<select id="pages">' in page
+    assert '<option value="" selected>by shop</option>' in page
+    assert '<option value="by_season/">by &lt;season&gt;</option>' in page
+    assert ">Columns" in page and "{{PAGES}}" not in page
+    plain = render(title="Fruit tables")
+    assert 'id="pages"' not in plain and "{{PAGES}}" not in plain
