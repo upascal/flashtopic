@@ -20,7 +20,7 @@ from typing import Sequence
 
 import pandas as pd
 
-from flashtopic.vocab.plan import load_plan
+from flashtopic.vocab.plan import AGREEMENT_TABLE, Plan, load_plan
 from flashtopic.vocab.vocabulary import load_vocabulary
 
 PALETTE = [("#3d6f9e", "#7fa9d6"), ("#c0533f", "#e58b78"), ("#3f8a4f", "#7cc28b"), ("#7d5aa3", "#b59ad8"),
@@ -34,7 +34,7 @@ def question_data(run_dir: str | Path, slug: str, answers: pd.DataFrame, *, grou
     ``answers`` (the answers counted in the tables)."""
     d = Path(run_dir)
     k = pd.read_csv(d / "kw_tables.csv")
-    plan = load_plan(d / "plan.yaml")
+    plan = load_plan(d / "plan.yaml") if (d / "plan.yaml").exists() else Plan(prompts=[], axes=[])
     voc = load_vocabulary(d / "vocab.yaml")
     groups = [g for g in dict.fromkeys(k.group) if g != "All"]
     words = answers.assign(_w=answers[text_col].str.split().str.len()).groupby(group_col)["_w"].median()
@@ -53,8 +53,9 @@ def question_data(run_dir: str | Path, slug: str, answers: pd.DataFrame, *, grou
                          "p": 1 if (lab and lab.findable == "partial") else 0,
                          "r": lab.regex if lab else "", "n": (lab.note if lab else "")[:400]})
         tid = re.sub(r"[^a-z0-9]+", "-", tb.lower()).strip("-")[:40].strip("-")
-        tables.append({"id": tid, "name": tb, "kind": a.kind if a else "agreement", "method": a.method if a else "regex",
-                       "varies": a.varies if a else "Items that nearly every answer mentions, for reference.", "rows": rows})
+        tables.append({"id": tid, "name": tb, "kind": a.kind if a else "agreement" if tb == AGREEMENT_TABLE else "", "method": a.method if a else "regex",
+                       "varies": a.varies if a else "Items that nearly every answer mentions, for reference."
+                       if tb == AGREEMENT_TABLE else "", "rows": rows})
     return {"slug": slug, "prompt": prompt or str(answers["prompt"].iloc[0]), "n": int(len(answers)), "models": groups,
             "words": [int(words[m]) for m in groups], "per": [int(per.get(m, 0)) for m in groups], "tables": tables,
             "judge": [{"name": a.name, "varies": a.varies} for a in plan.axes if a.method == "judge"],

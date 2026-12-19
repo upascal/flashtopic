@@ -15,6 +15,13 @@ the runs a page shows::
       breakfast: {data: data/breakfast/docs.jsonl, out: out/breakfast}
     site: {title: Breakfast answers, runs: [breakfast], out: out/site}
 
+``runs`` may also be written ``table_sets`` (an entry is a question's settings, not an execution).
+
+With ``vocab: vocab/{run}.yaml`` (``{run}`` is the entry's name), the regexes live in that file:
+``draft`` writes it once, people edit it and keep it in git, ``count`` makes the tables from it and
+the answers alone, and ``release`` freezes it as ``<releases>/<run>/v<N>.yaml`` (see
+:mod:`flashtopic.vocab.release`). Without it, ``build`` drafts the regexes from the plan every time.
+
 Settings resolve in this order, first wins: ``overrides`` (the CLI's flags), ``FLASHTOPIC_*``
 environment variables (``FLASHTOPIC_BUDGET=5``, ``FLASHTOPIC_SWEEP__MODEL=...``; ``__`` nests),
 the run's own entry, ``defaults``, then :data:`DEFAULTS`. Relative paths are relative to the
@@ -59,6 +66,9 @@ DEFAULTS: dict[str, Any] = {
     "families": [],
     "curation": None,
     "concepts": None,
+    "vocab": None,  # the edited vocabulary file, e.g. vocab/{run}.yaml
+    "releases": "releases",  # folder of frozen versions: <releases>/<run>/v<N>.yaml
+    "title": "",  # a release's title; default: the prompt
     "judge": {"backend": "api", "model": None, "per_label": 20},
     "key_env": "OPENROUTER_API_KEY",
     "budget": None,
@@ -76,7 +86,7 @@ GATES = {"plan": ("plan.yaml",), "tables": ("vocab.yaml", "kw_tables.csv")}
 # builds; their effect is in vocab.yaml, which the tables gate approves (and `diff` shows).
 # (A plan alone can't tell a new label from a fix to a drafted one, so new labels show up there:
 # `diff` lists them as added.)
-BUILD_OUTPUTS = ("vocab.yaml", "kw_tables.csv", "audit.csv")
+BUILD_OUTPUTS = ("vocab.yaml", "kw_tables.csv", "audit.csv", "precision_sample.csv", "tables.json")
 
 
 class ConfigError(ValueError):
@@ -239,6 +249,19 @@ class Run:
         return self.out / "dataset.jsonl" if self.settings.get("curation") else self.data
 
     @property
+    def vocab_file(self) -> Path | None:
+        """The edited vocabulary file, or None when the project builds from the plan every time."""
+        return Path(self.settings["vocab"]) if self.settings.get("vocab") else None
+
+    @property
+    def drafted(self) -> bool:
+        return self.vocab_file is not None and self.vocab_file.exists()
+
+    @property
+    def release_dir(self) -> Path:
+        return Path(self.settings["releases"]) / self.name
+
+    @property
     def budget(self) -> float | None:
         b = self.settings.get("budget")
         return None if b is None else float(b)
@@ -249,7 +272,13 @@ class Project:
 
     def __init__(self, path: Path, raw: dict, *, overrides: Mapping[str, Any] | None = None,
                  env: Mapping[str, str] | None = None):
-        self.path, self.root, self.raw = path, path.parent, raw
+        self.path, self.root = path, path.parent
+        site = raw.get("site")
+        self._both = [w for w, m in (("", raw), ("site.", site if isinstance(site, Mapping) else {}))
+                      if "runs" in m and "table_sets" in m]  # where both names are used
+        self.raw = raw = {("runs" if k == "table_sets" else k): v for k, v in raw.items()}
+        if isinstance(raw.get("site"), Mapping):
+            raw["site"] = {("runs" if k == "table_sets" else k): v for k, v in raw["site"].items()}
         self.ignored_env: list[str] = []  # FLASHTOPIC_* names that are no setting (another tool's, or a typo)
         self._env = _env_settings(os.environ if env is None else env, self.ignored_env)
         self._flags: dict = {}
@@ -269,7 +298,7 @@ class Project:
         s = _deep_merge(DEFAULTS, self.raw.get("defaults") or {})
         s = _deep_merge(s, {k: v for k, v in entry.items() if k not in RUN_KEYS})
         s = _deep_merge(_deep_merge(s, self._env), self._flags)
-        for k in PATH_KEYS:
+        for k in (*PATH_KEYS, "vocab", "releases"):
             if s.get(k):
                 s[k] = str(self._abs(s[k]))
         return s
@@ -277,6 +306,8 @@ class Project:
     def _validate(self) -> list[str]:
         p: list[str] = []
         raw = self.raw
+        for w in self._both:
+            p.append(f"use '{w}runs' or '{w}table_sets', not both: they are two names for one thing")
         for k in raw:
             if k not in {"defaults", "runs", "site"}:
                 p.append(f"unknown top-level key {k!r}{suggest(k, ['defaults', 'runs', 'site'])}")
@@ -296,6 +327,11 @@ class Project:
             if not RUN_KEYS <= set(entry):
                 continue
             s = self._settings(entry)
+            if s.get("vocab"):
+                s["vocab"] = s["vocab"].replace("{run}", str(name))
+                if other := next((r.name for r in self.runs.values() if r.settings.get("vocab") == s["vocab"]), None):
+                    p.append(f"runs.{name}.vocab is the same file as runs.{other}.vocab; give each its own "
+                             "(vocab: vocab/{run}.yaml in defaults does)")
             run = Run(str(name), self._abs(entry["data"]), self._abs(entry["out"]), s)
             if not run.data.exists():
                 p.append(f"runs.{name}.data: {run.data} does not exist")
@@ -367,13 +403,20 @@ class Project:
             return _hash(ver, _file_hash(run.data), s["fields"], s.get("curation"),
                          _file_hash(Path(s["curation"])) if s.get("curation") else None,
                          s["tables"]["per_group"])  # the default first_n
-        up = self.inputs_hash(run, STAGES[STAGES.index(stage) - 1]) if stage != "sweep" or s.get("curation") else None
+        up = None
+        if (stage != "sweep" or s.get("curation")) and not (stage == "build" and run.vocab_file):
+            up = self.inputs_hash(run, STAGES[STAGES.index(stage) - 1])
         if stage == "sweep":
             return _hash(ver, up, _file_hash(run.dataset), s["fields"], s["corpus_topic"], s["sweep"], s["tables"])
         if stage == "plan":
             return _hash(ver, up, s["plan"], s["families"])
         if stage == "build":
             concepts = Path(s["concepts"]) if s.get("concepts") else None
+            if run.vocab_file:  # counting: the vocabulary and the answers; not the sweep, nor the plan's regexes
+                return _hash("count", ver, self.inputs_hash(run, "curate") if s.get("curation") else None,
+                             _file_hash(run.dataset), s["fields"], _file_hash(run.vocab_file),
+                             _file_hash(concepts) if concepts else None, s["tables"], s["families"],
+                             s["judge"]["per_label"], stance_tables(run))  # the stance tables change the audit
             return _hash(ver, up, _file_hash(run.out / "plan.yaml"), s["tables"], s["families"],
                          _file_hash(concepts) if concepts else None,
                          s["judge"]["per_label"])  # the size of precision_sample.csv
@@ -394,6 +437,34 @@ class Project:
 
     def up_to_date(self, run: Run, stage: str) -> bool:
         return self.stage_status(run, stage) == "done"
+
+    # ---- the vocabulary file and its releases ------------------------------ #
+    def vocabulary(self, run: Run):
+        """The edited vocabulary, shared concepts filled in. ConfigError says what is wrong with it."""
+        from flashtopic.vocab.vocabulary import load_vocabulary
+
+        try:
+            return load_vocabulary(run.vocab_file, run.settings.get("concepts"))
+        except (ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as e:
+            raise ConfigError([f"{run.vocab_file}: {e}"]) from e
+
+    def release_status(self, run: Run) -> dict:
+        """The last release and whether the vocabulary still is that release: ``status`` is
+        'missing' (no vocabulary yet), 'unreleased', 'changed', 'released', or 'broken' when the
+        last release file is not as released (``problem`` says why; restore it from git)."""
+        from flashtopic.vocab.release import ReleaseError, content_hash, list_releases, load_release
+
+        if not run.drafted:
+            return {"status": "missing", "version": None, "hash8": None}
+        h = content_hash(self.vocabulary(run))
+        h8 = h.removeprefix("sha256:")[:8]
+        files = list_releases(run.release_dir)
+        try:
+            last = load_release(files[-1]) if files else None
+        except ReleaseError as e:
+            return {"status": "broken", "version": int(files[-1].stem[1:]), "hash8": h8, "problem": str(e)}
+        return {"status": "unreleased" if last is None else "released" if last.content_hash == h else "changed",
+                "version": last.version if last else None, "hash8": h8}
 
     # ---- gates ----------------------------------------------------------- #
     def gate_hash(self, run: Run, gate: str) -> str | None:
@@ -417,6 +488,9 @@ class Project:
     def approve(self, run: Run, gate: str, confirm: str) -> str:
         """Approve ``gate`` if ``confirm`` is the hash8 :meth:`gate_status` shows now. A hash
         taken before an edit no longer matches, so approval is always of what is there."""
+        if gate == "tables" and run.vocab_file:
+            raise GateError(f"{run.name}: releasing the vocabulary is the approval of its tables; use `release`",
+                            run=run.name, gate=gate)
         status, h8 = self.gate_status(run, gate)
         if h8 is None:
             raise GateError(f"{run.name}: nothing to approve for {gate!r} yet", run=run.name, gate=gate)
@@ -490,18 +564,47 @@ class Project:
         for stage in STAGES:
             if stage == "curate" and not run.settings.get("curation"):
                 continue
+            if run.vocab_file and stage in (("sweep", "plan") if run.drafted else ("build", "judge")):
+                continue  # drafting is over, or counting hasn't begun
             rec = st["stages"].get(stage, {})
             stages[stage] = {"status": self.stage_status(run, stage), "done_at": rec.get("done_at"),
                              "cost": rec.get("cost", 0.0)}
             if stage == "plan" and stages[stage]["status"] != "done":
                 # an existing plan.yaml with its 'same' groups is reused: `vocab plan` makes no LLM call
                 stages[stage]["free"] = _plan_complete(run.out / "plan.yaml")
+        if run.vocab_file:
+            if "build" in stages:
+                stages = {("count" if k == "build" else k): v for k, v in stages.items()}
+            gates = {}
+            if not run.drafted:
+                s, h8 = self.gate_status(run, "plan")
+                gates["plan"] = {"status": s, "hash8": h8}
+            rel = self.release_status(run)
+            return {"run": run.name, "stages": stages, "gates": gates, "vocab": str(run.vocab_file), "release": rel,
+                    "spent": self.spent(run), "budget": run.budget, "next": self._next_vocab(run, stages, gates, rel)}
         gates = {}
         for g in GATES:
             s, h8 = self.gate_status(run, g)
             gates[g] = {"status": s, "hash8": h8}
         return {"run": run.name, "stages": stages, "gates": gates, "spent": self.spent(run),
                 "budget": run.budget, "next": self._next(run, stages, gates)}
+
+    def _next_vocab(self, run: Run, stages: dict, gates: dict, rel: dict) -> str | None:
+        """:meth:`_next` for a run with a vocabulary file."""
+        cmd = f"flashtopic vocab {{}} {run.name}"
+        for stage in ("curate", "sweep", "plan"):
+            if stage in stages and stages[stage]["status"] != "done":
+                return cmd.format(stage)
+        if not run.drafted:
+            if gates["plan"]["status"] != "approved":
+                return f"flashtopic vocab approve plan {run.name} --confirm {gates['plan']['hash8']}"
+            return cmd.format("draft")
+        if rel["status"] == "broken":  # before anything else builds on the releases
+            return cmd.format("releases")
+        for stage in ("count", "judge"):
+            if stages[stage]["status"] != "done":
+                return cmd.format(stage)
+        return None if rel["status"] == "released" else cmd.format("release") + f" --confirm {rel['hash8']}"
 
     def _next(self, run: Run, stages: dict, gates: dict) -> str | None:
         """The next command to run, or None when the run is finished."""
@@ -543,6 +646,15 @@ def _unknown_keys(block: Mapping, schema: Mapping, where: str) -> list[str]:
 
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def stance_tables(run: Run) -> list[str]:
+    """The tables whose labels are stances (the plan's ``claims`` axes), which the audit lints for a
+    missing cue. The one thing counting takes from the plan; none without a plan."""
+    from flashtopic.vocab.plan import load_plan
+
+    p = run.out / "plan.yaml"
+    return [a.name for a in load_plan(p).axes if a.kind == "claims"] if p.exists() else []
 
 
 def _check_settings(s: Mapping) -> list[str]:

@@ -35,7 +35,7 @@ python -m spacy download en_core_web_trf  # optional: higher-accuracy NER / lemm
 ```
 
 To pin a release, which a project depending on flashtopic should do, add the tag:
-`flashtopic @ git+https://github.com/upascal/flashtopic@v0.8.3`. If you only need the LLM
+`flashtopic @ git+https://github.com/upascal/flashtopic@v0.9.0`. If you only need the LLM
 gateway or the prevalence estimators, the core install without an extra is enough.
 
 Set `Workspace(spacy_model="en_core_web_trf")` to run the NER + distinctiveness stages
@@ -388,31 +388,59 @@ model lists, filled-in prompts, runs) belongs in the project that uses flashtopi
 
 ### From the command line: `flashtopic vocab`
 
-A project folder's `flashtopic.yaml` names the runs (answers and output folder) and the settings
-they share; `flashtopic vocab init --data docs.jsonl` writes a starter one. Then:
+A project folder's `flashtopic.yaml` names the table sets (answers and output folder; the key is
+`table_sets`, or `runs`) and the settings they share; `flashtopic vocab init --data docs.jsonl`
+writes a starter one. The regexes are drafted once, into a file that you then edit and keep in git:
+
+| file | what it is | in git |
+|---|---|---|
+| `<out>/plan.yaml` | which tables to draft; not read again after the draft | if you like |
+| `vocab/q1.yaml` | **every regex; the file you edit** | yes |
+| `releases/q1/v1.yaml` | a frozen, numbered copy of it | yes, never edited |
+| `<out>/kw_tables.csv`, `<out>/tables.json` | the tables, and which regexes and answers made them | no: rebuild them |
 
 ```bash
-flashtopic vocab status                      # stages, gates, spend, and the next command
+flashtopic vocab status                      # stages, spend, and the next command
 flashtopic vocab run q1 --yes                # curate → sweep → plan, then stop at the plan gate (exit 3)
 flashtopic vocab approve plan q1 --confirm 3fa9c2e1   # after reading plan.yaml (hash from `status`)
-flashtopic vocab run q1 --yes                # build → judge, then stop at the tables gate
+flashtopic vocab draft q1                    # write vocab/q1.yaml, once; commit it
+
+# the review loop: edit vocab/q1.yaml, then
+flashtopic vocab count q1                    # vocabulary + answers → tables; free, no LLM
+flashtopic vocab diff q1                     # what the edit changed (--release 1: since v1)
 flashtopic vocab check q1                    # failing examples, lints, low precision (exit 4 on failures)
 flashtopic vocab show q1 --label 'Foods named: Oatmeal'
-flashtopic vocab approve tables q1 --confirm 0b7d1e44
-flashtopic vocab site
+flashtopic vocab merge q1 'Foods named: Oatmeal' Porridge
+
+git commit -am "Merge porridge into oatmeal"
+flashtopic vocab release q1 --confirm 0b7d1e44 --changes 'Porridge merged into Oatmeal'
+flashtopic vocab count q1 --release 1        # rebuild v1's tables (refuses other answers without --force)
+flashtopic vocab releases                    # list them, and check that none was edited
 ```
 
+- **Releases.** `release` writes every regex in full (shared concepts included) with a content
+  hash, the commit it came from, the flashtopic version and a hash of the answers counted, so the
+  file can be used outside the repository. It refuses if the vocabulary file has uncommitted
+  changes, hasn't been counted as it is, or fails `check`. The format is described in
+  `flashtopic.vocab.release`; `load_release` reads and verifies a file, and
+  `count_vocabulary(texts, groups, release.vocab, out)` makes its tables from Python.
+- **The vocabulary file** is never overwritten. Running `draft` again only lists the labels a
+  fresh draft has that yours doesn't. Writing `was: [old name]` on a label after a rename (`merge`
+  does it) lets `diff` pair the rows up, and `concept: <name>` in place of `regex` takes the
+  pattern from the shared `concepts` file.
+- **Upgrading a project from 0.8.** Nothing changes until you set `vocab: vocab/{run}.yaml` in
+  `defaults`. Then `draft --from-build` starts each file from the `vocab.yaml` of your last build.
+  Without the setting, `build` drafts the regexes from the plan every time, with hand-written ones
+  under each axis's `regex:`, and `approve tables` takes the place of `release`.
 - **Money.** `sweep`, `plan` and `judge` (api backend) cost money: `--dry-run` shows the uncached
   work and an estimate, they need `--yes` when there is no terminal, and they refuse past the
-  run's `budget` (exit 5) unless `--budget N` is passed. Every other command is free; `build`
-  never calls an LLM.
+  run's `budget` (exit 5) unless `--budget N` is passed. Every other command is free; `draft`,
+  `count` and `build` never call an LLM.
 - **Gates.** `approve` records the hash of the files as they are, so an edit after approval needs
-  a new approval. The plan gate covers the plan's design (axes, what they cover, `same`), not
-  the hand-written `regex:` fixes: those can change between builds, and the tables gate approves
-  their effect (`diff` lists any label a fix added). Agents should stop at a gate and let a
-  person approve.
+  a new approval. Two decisions are a person's: the plan, before regexes are drafted from it, and
+  the release, which approves the vocabulary and its tables. Agents should stop there.
 - **State.** Each run's `state.json` records which stages ran with which inputs; a changed input
-  marks every later stage stale, and a rerun of an up-to-date stage does nothing. `build` keeps
+  marks every later stage stale, and a rerun of an up-to-date stage does nothing. `count` and `build` keep
   the previous outputs in `.history/<n>/` for `diff`.
 - **Scripts and agents.** `--json` prints one JSON object on stdout; progress and errors go to
   stderr. `--agent` (or `FLASHTOPIC_AGENT=1`) means `--json --no-input`, with errors as
@@ -423,7 +451,7 @@ flashtopic vocab site
   itself stays in `.env`.
 - **Agent skills.** `flashtopic skill install` copies the skills that ship with this version
   into `.claude/skills/`: `flashtopic-vocab` (the workflow and its two stops),
-  `flashtopic-vocab-fix` (fixing failed checks in `plan.yaml`, with an example per fix) and
+  `flashtopic-vocab-fix` (fixing failed checks in the vocabulary file, with an example per fix) and
   `flashtopic-vocab-plan-review` (reviewing a proposed plan). Rerun it after upgrading; a copy
   you edited is left alone unless you pass `--force`. `flashtopic skill list` shows them.
 

@@ -740,6 +740,31 @@ def _concepts(x) -> dict[str, dict]:
     return load_concepts(x)
 
 
+def fill_concepts(d: dict, concepts) -> dict:
+    """A vocabulary dict with every label written as ``concept: <name>`` given that concept's
+    pattern and examples (its own examples, ``cue``, ``scope`` and so on are kept). Unlike
+    :func:`apply_concepts`, which matches labels to concepts by name, this is an explicit link in
+    the file. A label with both ``concept`` and ``regex``, or an unknown concept, is an error."""
+    import copy
+
+    cs, d = _concepts(concepts), copy.deepcopy(d)
+    for tname, spec in (d.get("tables") or {}).items():
+        for name, lab in ((spec or {}).get("labels") or {}).items():
+            if not isinstance(lab, dict) or "concept" not in lab:
+                continue
+            c = lab.pop("concept")
+            if "regex" in lab:
+                raise ValueError(f"{tname}: {name} has both a concept and a regex; keep one")
+            if c not in cs:
+                raise ValueError(f"{tname}: {name} uses the concept {c!r}, which the concepts file doesn't define")
+            lab["regex"] = cs[c]["regex"]
+            lab["note"] = "; ".join(x for x in [f"shared concept: {c}", lab.get("note")] if x)
+            for k in ("must_match", "must_not_match"):
+                if xs := _union([lab.get(k) or [], cs[c][k]]):
+                    lab[k] = xs
+    return d
+
+
 def apply_concepts(vocab: Vocabulary, concepts, *, skip_tables: Sequence[str] = ()) -> tuple[Vocabulary, list]:
     """Give every label whose name is a concept (or one of its aliases, compared by
     :func:`same_key`) the concept's pattern and examples, so the same name is counted the same
@@ -869,7 +894,8 @@ def merge_same(
                              "; ".join(x for x in ["same as: " + "; ".join(ordered[1:]), lab0.note] if x),
                              "partial" if any(t.labels[m].findable == "partial" for m in ms) else "yes",
                              _union(t.labels[m].must_match for m in ordered),
-                             _union(t.labels[m].must_not_match for m in ordered), lab0.cue, lab0.within)
+                             _union(t.labels[m].must_not_match for m in ordered), lab0.cue, lab0.within,
+                             _union(t.labels[m].was for m in ordered))
             new[first] = lab
             srcs = [s for m in ordered for s in _src_list(src.pop(f"{t.name}: {m}", None))]
             if srcs:

@@ -33,8 +33,10 @@ Exit codes (flashtopic vocab):
   1   runtime failure (the message says what failed)
   2   usage error, or a paid step with no TTY and no --yes (the message names the flag)
   3   gate not approved: the plan or the tables are unapproved, missing, or changed
-      since approval (`flashtopic vocab status` shows the hash to approve)
-  4   `check` found failures of a kind listed in check.fail_on
+      since approval (`flashtopic vocab status` shows the hash to approve), or the
+      vocabulary changed since its last release
+  4   `check` found failures of a kind listed in check.fail_on, or a release file was
+      edited or is broken (`flashtopic vocab releases` lists them; restore it from git)
   5   a paid step would pass the run's budget (raise it with --budget N)
   75  retryable: an LLM call hit a rate limit, timeout or network error; run it again
   78  bad config: flashtopic.yaml, a missing model or API key
@@ -159,8 +161,13 @@ def _need_done(project, run, stage: str, before: str) -> None:
     status = project.stage_status(run, stage)
     if status != "done":
         why = "has not run" if status == "missing" else "is out of date (its inputs changed)"
-        raise CliError("NOT_READY", f"{run.name}: {stage} {why}; {before} needs it",
-                       hint=f"flashtopic vocab {stage} {run.name}")
+        raise CliError("NOT_READY", f"{run.name}: {_verb(run, stage)} {why}; {before} needs it",
+                       hint=f"flashtopic vocab {_verb(run, stage)} {run.name}")
+
+
+def _verb(run, stage: str) -> str:
+    """The command that does ``stage``: with a vocabulary file, `count` makes the tables."""
+    return "count" if stage == "build" and run.vocab_file else stage
 
 
 def _gate(project, run, gate: str) -> None:
@@ -340,11 +347,13 @@ def cmd_init(args, out: Out) -> int:
             "corpus_topic": "",
             "sweep": {"model": None, "roles": [], "per_group": 40},
             "tables": {"per_group": 100, "min_answers": 0},
+            "vocab": "vocab/{run}.yaml",
+            "releases": "releases",
             "plan": {"model": None, "question": ""},
             "key_env": "OPENROUTER_API_KEY",
             "budget": 5.0,
         },
-        "runs": {run_name: {"data": data_path, "out": f"out/{run_name}"}},
+        "table_sets": {run_name: {"data": data_path, "out": f"out/{run_name}"}},
     }
     text = ("# flashtopic vocab project: `flashtopic vocab status` shows what to run next.\n"
             "# Set sweep.model and plan.model (OpenRouter ids) before the paid steps.\n"
@@ -379,6 +388,13 @@ def _status_text(d: dict) -> str:
             lines.append(f"  {name:<8} {s['status']}{cost}{free}")
         for g, s in r["gates"].items():
             lines.append(f"  {g + ' gate':<12} {s['status']}" + (f" ({s['hash8']})" if s["hash8"] else ""))
+        if rel := r.get("release"):
+            lines.append(f"  vocab    {r['vocab']}" + ("" if rel["hash8"] else " (not drafted yet)"))
+            lines.append("  release  " + {"missing": "none", "unreleased": f"none yet (vocabulary is {rel['hash8']})",
+                                          "released": f"v{rel['version']} (vocabulary unchanged since)",
+                                          "changed": f"v{rel['version']}; the vocabulary changed since ({rel['hash8']})",
+                                          "broken": f"v{rel['version']} is not as released: {rel.get('problem')}",
+                                          }[rel["status"]])
         budget = f" of ${r['budget']:.2f}" if r["budget"] is not None else ""
         lines.append(f"  spent    ${r['spent']:.2f}{budget}")
         lines.append(f"  next     {r['next'] or 'nothing: the run is complete'}")
@@ -568,6 +584,9 @@ def cmd_approve(args, out: Out) -> int:
     project = _project(args)
     run = _runs(project, [args.run])[0]
     status, h8 = project.gate_status(run, args.gate)
+    if args.gate == "tables" and run.vocab_file:
+        raise CliError("USE_RELEASE", f"{run.name}: releasing the vocabulary is the approval of its tables", exit=USAGE,
+                       hint=f"flashtopic vocab release {run.name} --confirm <hash from status>")
     if args.dry_run:
         ok = h8 is not None and args.confirm.strip().lower() == h8
         out.result({"run": run.name, "gate": args.gate, "status": status, "hash8": h8, "would_approve": ok},
@@ -586,6 +605,9 @@ def cmd_approve(args, out: Out) -> int:
 def _build_one(args, out: Out, project, run) -> dict:
     from flashtopic.vocab.pipeline import OfflineError, run_plan
 
+    if run.vocab_file:
+        raise CliError("USE_COUNT", f"{run.name}: its regexes live in {run.vocab_file}, which build would not read; "
+                       "use count", exit=USAGE, hint=f"flashtopic vocab {'count' if run.drafted else 'draft'} {run.name}")
     if project.up_to_date(run, "build") and not args.force:
         return {"run": run.name, "status": "up_to_date"}
     _need_done(project, run, "sweep", "build")
@@ -624,6 +646,346 @@ def _build_text(d: dict) -> str:
 def cmd_build(args, out: Out) -> int:
     project = _project(args)
     out.result({"runs": [_build_one(args, out, project, run) for run in _runs(project, args.runs)]}, _build_text)
+    return OK
+
+
+DRAFT_HEADER = """The regexes behind the tables of {run}: edit this file, then `flashtopic vocab count {run}`.
+Drafted once by flashtopic; nothing overwrites it. Keep it in git. `flashtopic vocab release {run}`
+freezes it as a numbered version.
+  a label is a regex, or a mapping with regex and any of:
+    must_match / must_not_match: short texts the regex must / must not find
+    cue, within: a second regex that must match in the same sentence (or clause)
+    concept: <name>    instead of regex: the pattern shared in the concepts file
+    was: [<old name>]  after a rename, so comparisons pair the rows up
+  `flashtopic vocab merge {run} 'Table: A' B` merges two labels."""
+
+
+def _need_vocab_setting(run) -> None:
+    if not run.vocab_file:
+        raise CliError("NO_VOCAB_FILE", f"{run.name}: flashtopic.yaml sets no vocab file; add "
+                       "`vocab: vocab/{run}.yaml` to defaults", exit=CONFIG, hint=f"flashtopic vocab config {run.name}")
+
+
+def _need_intact(run, rel: dict) -> None:
+    """Stop when the last release file was edited or damaged: restore it before anything builds on it."""
+    if rel["status"] == "broken":
+        raise CliError("BAD_RELEASE", rel["problem"], exit=CHECK, hint=f"flashtopic vocab releases {run.name}",
+                       details={"run": run.name, **rel})
+
+
+def _need_vocab(run) -> None:
+    _need_vocab_setting(run)
+    if not run.drafted:
+        raise CliError("NOT_READY", f"{run.name}: {run.vocab_file} does not exist yet",
+                       hint=f"flashtopic vocab draft {run.name}")
+
+
+def _link_concepts(d: dict, concepts) -> dict:
+    """A drafted vocabulary dict whose concept labels say ``concept: <name>`` rather than repeat
+    the pattern, so editing the concept changes every table that uses it."""
+    from flashtopic.vocab.plan import load_concepts
+
+    cs = load_concepts(concepts)
+    for spec in d["tables"].values():
+        for name, lab in spec["labels"].items():
+            note = lab.get("note", "") if isinstance(lab, dict) else ""
+            c = next((c for c in cs if note.startswith(f"hand-written pattern (concept {c})")), None)
+            if c is None or lab["regex"] != cs[c]["regex"]:
+                continue
+            own = {k: [x for x in lab.get(k) or [] if x not in cs[c][k]] for k in ("must_match", "must_not_match")}
+            rest = {k: v for k, v in lab.items() if k not in ("regex", "note", *own)}
+            spec["labels"][name] = {"concept": c, **rest, **{k: v for k, v in own.items() if v}}
+    return d
+
+
+def _draft(args, out: Out, project, run) -> Path:
+    """A fresh draft from the plan, in <out>/draft/. Never calls an LLM."""
+    from flashtopic.vocab.pipeline import OfflineError, run_plan
+
+    _need_done(project, run, "sweep", "draft")
+    _gate(project, run, "plan")
+    _require(project, run, "build")
+    _, texts, groups, sample, prompt = _inputs(run)
+    entities, tags = _swept(run, sample, prompt)
+    work = run.out / "draft"
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(run.out / "plan.yaml", work / "plan.yaml")
+    try:
+        run_plan(_prompt_data(run, texts, groups, entities, tags, prompt), work,
+                 question=run.settings["plan"]["question"] or "", families=run.settings["families"],
+                 plan_model=run.settings["plan"]["model"] or "unused", min_docs=run.settings["tables"]["min_docs"],
+                 concepts=run.settings.get("concepts"), precision_per_label=run.settings["judge"]["per_label"],
+                 offline=True, log=_log_writer(out))
+    except OfflineError as e:
+        raise CliError("NOT_READY", f"{run.name}: {e}", hint=f"flashtopic vocab plan {run.name}") from e
+    return work / "vocab.yaml"
+
+
+def cmd_draft(args, out: Out) -> int:
+    import yaml
+
+    from flashtopic.vocab.project import atomic_write
+    from flashtopic.vocab.vocabulary import load_vocabulary
+
+    project = _project(args)
+    results = []
+    for run in _runs(project, args.runs):
+        _need_vocab_setting(run)
+        built = run.out / "vocab.yaml"
+        if args.from_build and run.drafted:
+            raise CliError("EXISTS", f"{run.name}: {run.vocab_file} already exists, and draft never overwrites it",
+                           exit=USAGE, hint=f"flashtopic vocab count {run.name}")
+        if args.from_build and not built.exists():
+            raise CliError("NOT_READY", f"{run.name}: there is no earlier build in {run.out}",
+                           hint=f"flashtopic vocab draft {run.name}")
+        if args.dry_run:
+            if not args.from_build:
+                _need_done(project, run, "sweep", "draft")
+                _gate(project, run, "plan")
+            results.append({"run": run.name, "status": "dry_run", "vocab": str(run.vocab_file), "exists": run.drafted})
+            continue
+        src = built if args.from_build else _draft(args, out, project, run)
+        new = load_vocabulary(src)
+        if run.drafted:  # yours stays as it is; say what a fresh draft has that it doesn't
+            mine = project.vocabulary(run)
+            have = set(mine.keys()) | {f"{lab.table}: {w}" for lab in mine.labels() for w in lab.was}
+            extra = [{"label": k, "regex": new[k].regex} for k in new.keys() if k not in have]
+            _truncated(out, min(len(extra), args.limit), len(extra), "labels", f"raise --limit or read {src}")
+            results.append({"run": run.name, "status": "kept", "vocab": str(run.vocab_file), "draft": str(src),
+                            "n_not_in_yours": len(extra), "not_in_yours": extra[:args.limit]})
+            continue
+        d = new.to_dict()
+        if run.settings.get("concepts"):
+            d = _link_concepts(d, run.settings["concepts"])
+        head = "".join(f"# {x}\n" for x in DRAFT_HEADER.format(run=run.name).splitlines())
+        atomic_write(run.vocab_file, head + yaml.safe_dump(d, allow_unicode=True, sort_keys=False, width=1000))
+        results.append({"run": run.name, "status": "drafted", "vocab": str(run.vocab_file),
+                        "labels": len(new.labels()), "tables": len(new.tables), "next": project.status(run)["next"]})
+
+    def human(d):
+        lines = []
+        for r in d["runs"]:
+            if r["status"] == "drafted":
+                lines.append(f"{r['run']}: wrote {r['vocab']} ({r['labels']} labels in {r['tables']} tables); commit it, then edit it")
+            elif r["status"] == "kept":
+                lines.append(f"{r['run']}: {r['vocab']} left as it is; a fresh draft has {r['n_not_in_yours']} labels it doesn't"
+                             + (f" ({r['draft']})" if r["n_not_in_yours"] else ""))
+                lines += [f"  + {x['label']}: {x['regex']}" for x in r["not_in_yours"]]
+            else:
+                lines.append(f"{r['run']}: would " + ("compare a fresh draft with " if r["exists"] else "write ") + r["vocab"])
+        return "\n".join(lines)
+
+    out.result({"runs": results}, human)
+    return OK
+
+
+def _write_tables(run, vocab, dest: Path, texts, groups, *, release: int | None, out: Out):
+    """Count ``vocab`` into ``dest``, with the vocabulary used and ``tables.json``, which says
+    exactly which regexes and answers the tables come from."""
+    from flashtopic import __version__
+    from flashtopic.vocab.pipeline import count_vocabulary
+    from flashtopic.vocab.project import atomic_write, stance_tables
+    from flashtopic.vocab.release import answers_hash, content_hash
+    from flashtopic.vocab.vocabulary import save_vocabulary
+
+    _, audit = count_vocabulary({run.name: texts}, {run.name: groups}, vocab, dest, families=run.settings["families"],
+                                stance_tables=stance_tables(run), precision_per_label=run.settings["judge"]["per_label"],
+                                log=_log_writer(out))
+    save_vocabulary(vocab, dest / "vocab.yaml", header="A copy of the vocabulary these tables were counted with. Edits here do nothing.")
+    info = {"id": run.name, "release": release, "content_hash": content_hash(vocab),
+            "answers": {"n_docs": len(texts), "hash": answers_hash(texts, groups)}, "flashtopic": __version__}
+    atomic_write(dest / "tables.json", json.dumps(info, indent=2) + "\n")
+    return audit, info
+
+
+def _load_release(run, version: int):
+    from flashtopic.vocab.release import ReleaseError, list_releases, load_release, release_path
+
+    p = release_path(run.release_dir, version)
+    if not p.exists():
+        have = ", ".join(x.stem for x in list_releases(run.release_dir)) or "none"
+        raise CliError("UNKNOWN_RELEASE", f"{run.name}: no release v{version} in {run.release_dir}; releases: {have}", exit=USAGE)
+    try:
+        return load_release(p)
+    except ReleaseError as e:
+        raise CliError("BAD_RELEASE", str(e), exit=CHECK) from e
+
+
+def _same_answers(run, release, texts, groups, *, force: bool, dry_run: bool, out: Out) -> bool | None:
+    """Whether the answers about to be counted are the ones ``release`` was made from (None: the
+    release doesn't say). Different answers give different tables, so they need --force."""
+    from flashtopic.vocab.release import answers_hash
+
+    want = (release.header.get("answers") or {}).get("hash")
+    if not want:
+        out.warn(f"{run.name}: v{release.version} doesn't record its answers; the tables may not be the ones released")
+        return None
+    if answers_hash(texts, groups) == want:
+        return True
+    n = (release.header.get("answers") or {}).get("n_docs")
+    why = (f"{run.name}: the answers differ from those v{release.version} was released with "
+           f"({len(texts)} answers now, {n} then, or the same number with other texts or groups), so its tables "
+           "would not be rebuilt; the data, curation or the tables settings changed")
+    if not (force or dry_run):
+        raise CliError("ANSWERS_CHANGED", why, hint=f"flashtopic vocab count {run.name} --release {release.version} --force")
+    out.warn(why + ("" if dry_run else "; counting them anyway (--force)"))
+    return False
+
+
+def _count_one(args, out: Out, project, run) -> dict:
+    if args.release is None:
+        _need_vocab(run)
+        if project.up_to_date(run, "build") and not args.force:
+            return {"run": run.name, "status": "up_to_date"}
+        vocab, rel = project.vocabulary(run), project.release_status(run)
+        dest, version = run.out, rel["version"] if rel["status"] == "released" else None
+    else:
+        release = _load_release(run, args.release)
+        vocab, version = release.vocab, args.release
+        dest = run.out / "releases" / f"v{version}"
+    if run.settings.get("curation"):
+        _need_done(project, run, "curate", "count")
+    _require(project, run, "build")
+    _, texts, groups, _, _ = _inputs(run)
+    same = None
+    if args.release is not None:
+        same = _same_answers(run, release, texts, groups, force=args.force, dry_run=args.dry_run, out=out)
+    if args.dry_run:
+        return {"run": run.name, "status": "dry_run", "answers": len(texts), "path": str(dest), "same_answers": same}
+    snap = project.snapshot(run) if args.release is None else None
+    try:
+        audit, info = _write_tables(run, vocab, dest, texts, groups, release=version, out=out)
+    except BaseException:
+        if snap is not None:
+            for f in snap.iterdir():  # put the last complete count back
+                shutil.copy2(f, run.out / f.name)
+            shutil.rmtree(snap, ignore_errors=True)
+        raise
+    if args.release is None:
+        project.mark_done(run, "build")
+    return {"run": run.name, "status": "counted", "release": version, "same_answers": same,
+            "content_hash": info["content_hash"],
+            "labels": len(vocab.labels()), "tables": len(vocab.tables), "answers": len(texts),
+            "audit": audit["kind"].value_counts().to_dict(), "path": str(dest / "kw_tables.csv"),
+            "history": str(snap) if snap else None}
+
+
+def cmd_count(args, out: Out) -> int:
+    project = _project(args)
+    out.result({"runs": [_count_one(args, out, project, run) for run in _runs(project, args.runs)]}, lambda d: "\n".join(
+        f"{r['run']}: {r['status']}" + (
+            f", {r['labels']} labels in {r['tables']} tables over {r['answers']} answers"
+            + (f" (release v{r['release']})" if r["release"] else "") + "; audit: "
+            + (", ".join(f"{k} {v}" for k, v in r["audit"].items()) or "clean") + f"\n  {r['path']}"
+            if r["status"] == "counted" else "") for r in d["runs"]))
+    return OK
+
+
+def cmd_merge(args, out: Out) -> int:
+    import tempfile
+
+    from flashtopic.vocab.edit import merge_in_file
+
+    project = _project(args)
+    run = _runs(project, [args.run])[0]
+    _need_vocab(run)
+    vocab = project.vocabulary(run)
+    first = _find_label(vocab, args.label)
+    table, name = first.split(": ", 1)
+    names = [name]
+    for x in args.labels:
+        key = _find_label(vocab, x if x.startswith(f"{table}: ") else f"{table}: {x}")
+        names.append(key.split(": ", 1)[1])
+    path = run.vocab_file
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            if args.dry_run:
+                path = Path(shutil.copy(run.vocab_file, tmp))
+            lab = merge_in_file(path, table, names, args.name)
+    except ValueError as e:
+        raise CliError("CANNOT_MERGE", str(e), exit=USAGE) from e
+    new = project.vocabulary(run)[lab.key].regex if not args.dry_run else vocab[first].regex if len(names) == 1 else lab.regex
+    out.result({"run": run.name, "label": lab.key, "was": lab.was, "regex": new, "written": not args.dry_run},
+               lambda d: f"{d['label']} (was: {', '.join(d['was'])})\n  regex: {d['regex']}"
+                         + ("" if d["written"] else "\n  dry run: nothing written"))
+    return OK
+
+
+def cmd_release(args, out: Out) -> int:
+    """Freeze the reviewed vocabulary. A person's decision: it is the approval of the tables."""
+    from flashtopic.vocab.project import atomic_write
+    from flashtopic.vocab.release import ReleaseError, answers_hash, git_source, list_releases, write_release
+
+    project = _project(args)
+    run = _runs(project, [args.run])[0]
+    _need_vocab(run)
+    rel = project.release_status(run)
+    _need_intact(run, rel)
+    if rel["status"] == "released":
+        out.result({"run": run.name, "status": "up_to_date", "version": rel["version"]},
+                   lambda d: f"{d['run']}: nothing changed since v{d['version']}")
+        return OK
+    _need_done(project, run, "build", "release")
+    if args.confirm.strip().lower() != rel["hash8"]:
+        raise CliError("CONFIRM_MISMATCH", f"{run.name}: --confirm {args.confirm!r} does not match the vocabulary as it is "
+                       f"now ({rel['hash8']}); look again before releasing", exit=USAGE, hint=f"flashtopic vocab status {run.name}")
+    failures = _check_one(project, run, 0)["failures"]
+    if failures:
+        raise CliError("CHECK_FAILED", f"{run.name}: check fails ({', '.join(f'{k} {v}' for k, v in failures.items())})",
+                       exit=CHECK, hint=f"flashtopic vocab check {run.name}")
+    if not project.up_to_date(run, "judge"):
+        out.warn(f"{run.name}: no judge verdicts for this vocabulary")
+    rows, texts, groups, _, prompt = _inputs(run)
+    prompts = list(dict.fromkeys(r["prompt"] for r in rows if r["prompt"])) or [run.name]
+    concepts = run.settings.get("concepts")
+    try:
+        source = git_source(run.vocab_file, *([concepts] if concepts else []))
+        if args.dry_run:
+            n = len(list_releases(run.release_dir)) + 1
+            out.result({"run": run.name, "status": "dry_run", "version": n, "source": source},
+                       lambda d: f"{d['run']}: would release v{d['version']} from commit {d['source']['commit'][:8]}")
+            return OK
+        r = write_release(project.vocabulary(run), run.release_dir, id=run.name, title=run.settings["title"] or prompt or run.name,
+                          prompts=prompts, source=source, changes=args.changes or "",
+                          answers={"n_docs": len(texts), "hash": answers_hash(texts, groups)})
+    except ReleaseError as e:
+        raise CliError("NOT_RELEASED", f"{run.name}: {e}", hint=f"flashtopic vocab status {run.name}") from e
+    info = run.out / "tables.json"  # the tables just reviewed are this release's tables
+    atomic_write(info, json.dumps({**json.loads(info.read_text(encoding="utf-8")), "release": r.version}, indent=2) + "\n")
+    out.result({"run": run.name, "status": "released", "version": r.version, "content_hash": r.content_hash, "path": str(r.path)},
+               lambda d: f"{d['run']}: released v{d['version']} → {d['path']}; commit it")
+    return OK
+
+
+def cmd_releases(args, out: Out) -> int:
+    from flashtopic.vocab.release import ReleaseError, list_releases, load_release
+
+    project = _project(args)
+    results = []
+    for run in _runs(project, args.runs):
+        rows = []
+        for p in list_releases(run.release_dir):
+            try:
+                r = load_release(p)
+                rows.append({"version": r.version, "ok": True, "created_at": str(r.header["created_at"]),
+                             "labels": len(r.vocab.labels()), "content_hash": r.content_hash,
+                             "commit": r.header["source"].get("commit"), "changes": r.header.get("changes", ""), "path": str(p)})
+            except ReleaseError as e:
+                rows.append({"version": int(p.stem[1:]), "ok": False, "problem": str(e), "path": str(p)})
+        results.append({"run": run.name, "releases": rows})
+
+    def human(d):
+        lines = []
+        for r in d["runs"]:
+            lines.append(f"{r['run']}:" + ("" if r["releases"] else " no releases"))
+            lines += [f"  v{x['version']}  {x['created_at'][:10]}  {x['labels']} labels  {x['content_hash'][7:15]}  {x['changes']}".rstrip()
+                      if x["ok"] else f"  v{x['version']}  BROKEN: {x['problem']}" for x in r["releases"]]
+        return "\n".join(lines)
+
+    out.result({"runs": results}, human)
+    bad = [x["path"] for r in results for x in r["releases"] if not x["ok"]]
+    if bad:
+        raise CliError("BAD_RELEASE", f"not as released: {', '.join(bad)}", exit=CHECK)
     return OK
 
 
@@ -822,6 +1184,8 @@ def cmd_diff(args, out: Out) -> int:
 
     project = _project(args)
     run = _runs(project, [args.run])[0]
+    if args.release is not None:
+        return _diff_release(args, out, project, run)
     hist = project.history(run)
     if not hist:
         out.result({"run": run.name, "since": None, "labels": {}, "shares": []},
@@ -834,13 +1198,59 @@ def cmd_diff(args, out: Out) -> int:
     old_dir = run.out / ".history" / since
     old = load_vocabulary(old_dir / "vocab.yaml") if (old_dir / "vocab.yaml").exists() else None
     new = load_vocabulary(run.out / "vocab.yaml")
+    tables = None
+    if (old_dir / "kw_tables.csv").exists():
+        tables = pd.read_csv(old_dir / "kw_tables.csv"), pd.read_csv(run.out / "kw_tables.csv")
+    extra: dict = {"since": since}
+    infos = [json.loads(f.read_text(encoding="utf-8")) for f in (old_dir / "tables.json", run.out / "tables.json")
+             if f.exists()]
+    if len(infos) == 2:  # both say which answers they counted: share changes may come from the answers
+        extra["answers_changed"] = infos[0]["answers"]["hash"] != infos[1]["answers"]["hash"]
+    _diff(args, out, run, old, new, tables, f"snapshot {since}", extra)
+    return OK
+
+
+def _diff_release(args, out: Out, project, run) -> int:
+    """The vocabulary as it is now against a release, both counted on the same answers: every
+    share change comes from the regexes."""
+    from flashtopic.vocab.match import match_matrix, shares
+
+    _need_vocab(run)
+    old, new = _load_release(run, args.release).vocab, project.vocabulary(run)
+    _, texts, groups, _, _ = _inputs(run)
+    tables = tuple(shares(match_matrix(texts, v), groups) for v in (old, new))
+    _diff(args, out, run, old, new, tables, f"release v{args.release}", {"since": None, "release": args.release})
+    return OK
+
+
+def _renamed(old, new) -> dict[str, str]:
+    """Old label key → the label it became, by the ``was`` lists."""
+    gone = set(old.keys()) - set(new.keys()) if old else set()
+    return {k: lab.key for lab in new.labels() for w in lab.was if (k := f"{lab.table}: {w}") in gone}
+
+
+def _diff(args, out: Out, run, old, new, tables, what: str, extra: dict) -> None:
+    import pandas as pd
+
+    moved = _renamed(old, new)
+    into: dict[str, list[str]] = {}
+    for a, b in moved.items():
+        into.setdefault(b, []).append(a)
     o = {k: old[k].regex for k in old.keys()} if old else {}
     n = {k: new[k].regex for k in new.keys()}
-    labels = {"added": sorted(set(n) - set(o)), "removed": sorted(set(o) - set(n)),
+    labels = {"added": sorted(set(n) - set(o) - set(into)), "removed": sorted(set(o) - set(n) - set(moved)),
+              "renamed": [{"label": b, "was": a} for b, a in sorted(into.items())],
               "changed": [{"label": k, "before": o[k], "after": n[k]} for k in sorted(set(o) & set(n)) if o[k] != n[k]]}
     shares: list[dict] = []
-    if (old_dir / "kw_tables.csv").exists():
-        a, b = pd.read_csv(old_dir / "kw_tables.csv"), pd.read_csv(run.out / "kw_tables.csv")
+    if tables is not None:
+        a, b = tables
+        # a renamed label is compared with its old row, a merged one with the row it was merged into
+        plain = {v[0]: k for k, v in into.items() if k not in o}
+        key = a.table + ": " + a.label
+        a = a[~key.isin(set(moved) - set(plain))].copy()
+        a["label"] = [plain[k].split(": ", 1)[1] if k in plain else lab for k, lab in zip(a.table + ": " + a.label, a.label)]
+        if "by" in a.columns and "by" in b.columns:
+            a, b = a[a.by == "model"], b[b.by == "model"]
         keys = ["table", "label", "group"]
         m = a[keys + ["share"]].merge(b[keys + ["share"]], on=keys, how="outer", suffixes=("_before", "_after")).fillna(0)
         m["delta"] = (m.share_after - m.share_before).round(4)
@@ -852,14 +1262,16 @@ def cmd_diff(args, out: Out) -> int:
         shares = top.head(args.limit).rename(columns={"share_before": "before", "share_after": "after"}).to_dict("records")
 
     def human(d):
-        lines = [f"{d['run']}: changes since snapshot {d['since']}"]
+        lines = [f"{d['run']}: changes since {what}"]
+        if d.get("answers_changed"):
+            lines.append("  note: the answers changed too, so share changes are not only from the regexes")
         lines += [f"  + {k}" for k in d["labels"]["added"]] + [f"  - {k}" for k in d["labels"]["removed"]]
+        lines += [f"  = {c['label']} (was: {', '.join(x.split(': ', 1)[1] for x in c['was'])})" for c in d["labels"]["renamed"]]
         lines += [f"  ~ {c['label']}: {c['before']}  →  {c['after']}" for c in d["labels"]["changed"]]
         lines += [f"  share {s['label']} [{s['group']}]: {s['before']:.3f} → {s['after']:.3f}" for s in d["shares"]]
         return "\n".join(lines)
 
-    out.result({"run": run.name, "since": since, "labels": labels, "shares": shares}, human)
-    return OK
+    out.result({"run": run.name, **extra, "labels": labels, "shares": shares}, human)
 
 
 def cmd_site(args, out: Out) -> int:
@@ -872,7 +1284,17 @@ def cmd_site(args, out: Out) -> int:
     if not cfg.get("runs"):
         raise CliError("BAD_CONFIG", "flashtopic.yaml has no site.runs", exit=CONFIG)
     runs = _runs(project, cfg["runs"])
-    blocked = [r for r in runs if project.gate_status(r, "tables")[0] != "approved"]
+    for r in runs:
+        if r.vocab_file:  # the page shows a release's tables
+            _need_vocab(r)
+            rel = project.release_status(r)
+            _need_intact(r, rel)
+            if rel["status"] != "released":
+                raise CliError("GATE_NOT_APPROVED", f"{r.name}: the vocabulary "
+                               + ("has no release yet" if rel["version"] is None else f"changed since v{rel['version']}"),
+                               exit=GATE, hint=f"flashtopic vocab status {r.name}", details={"run": r.name, **rel})
+            _need_done(project, r, "build", "site")
+    blocked = [r for r in runs if not r.vocab_file and project.gate_status(r, "tables")[0] != "approved"]
     if blocked:
         r = blocked[0]
         _gate(project, r, "tables")
@@ -911,19 +1333,31 @@ def cmd_run(args, out: Out) -> int:
         one = argparse.Namespace(**{**vars(args), "runs": [run.name], "replan": False, "resame": False})
         quiet = Out(json=True, quiet=out.quiet, verbose=out.verbose, debug=out.debug, no_input=out.no_input)
         for stage, fn in (("curate", cmd_curate), ("sweep", cmd_sweep), ("plan", cmd_plan)):
-            if stage == "curate" and not run.settings.get("curation"):
+            if stage == "curate" and not run.settings.get("curation") or stage != "curate" and run.drafted:
                 continue
             if not project.up_to_date(run, stage):
                 _silent(fn, one, quiet)
                 steps.append(stage)
-        if project.gate_status(run, "plan")[0] != "approved":
+        if not run.drafted and project.gate_status(run, "plan")[0] != "approved":
             results.append({"run": run.name, "steps": steps, "stopped_at": "plan", "gate": project.status(run)["gates"]["plan"]})
             stopped.append(run.name)
             continue
-        for stage, fn in (("build", cmd_build), ("judge", cmd_judge)):
+        if run.vocab_file and not run.drafted:
+            _silent(cmd_draft, argparse.Namespace(**{**vars(one), "from_build": False}), quiet)
+            steps.append("draft")
+        one.release = None
+        for stage, fn in (("build", cmd_count if run.vocab_file else cmd_build), ("judge", cmd_judge)):
             if not project.up_to_date(run, stage):
                 _silent(fn, one, quiet)
-                steps.append(stage)
+                steps.append(_verb(run, stage))
+        if run.vocab_file:
+            rel = project.release_status(run)
+            _need_intact(run, rel)
+            stop = None if rel["status"] == "released" else "release"
+            if stop:
+                stopped.append(run.name)
+            results.append({"run": run.name, "steps": steps, "stopped_at": stop, "gate": rel if stop else None})
+            continue
         stop = None if project.gate_status(run, "tables")[0] == "approved" else "tables"
         if stop:
             stopped.append(run.name)
@@ -931,7 +1365,7 @@ def cmd_run(args, out: Out) -> int:
                         "gate": project.status(run)["gates"][stop] if stop else None})
     out.result({"runs": results}, lambda d: "\n".join(
         f"{r['run']}: ran {', '.join(r['steps']) or 'nothing (up to date)'}"
-        + (f"; stopped at the {r['stopped_at']} gate ({r['gate']['hash8']}): review, then approve" if r["stopped_at"] else "")
+        + (f"; stopped at the {r['stopped_at']} gate ({r['gate']['hash8']}): review, then {'release' if r['stopped_at'] == 'release' else 'approve'}" if r["stopped_at"] else "")
         for r in d["runs"]))
     if stopped:
         r = next(x for x in results if x["stopped_at"])
@@ -983,7 +1417,7 @@ def _common(json_only=False) -> argparse.ArgumentParser:
 
 
 def _runs_arg(p):
-    p.add_argument("runs", nargs="*", metavar="RUN", help="runs from flashtopic.yaml (default: all)")
+    p.add_argument("runs", nargs="*", metavar="RUN", help="table sets (runs) from flashtopic.yaml (default: all)")
 
 
 def _mutating(p, force_help="redo it even if it is up to date"):
@@ -1036,6 +1470,31 @@ COMMANDS = {
               "audit.csv and precision_sample.csv from the approved plan. Never calls an LLM. Exit 3 if the plan "
               "is unapproved or changed since approval. The previous outputs go to .history/<n>/ first.",
               ["flashtopic vocab build breakfast", "flashtopic vocab build --dry-run"]),
+    "draft": ("write the vocabulary file once, from the approved plan (free)", "Draft a regex per label from the "
+              "approved plan and the sweep, and write them to the run's vocab file. If that file exists it is never "
+              "touched: draft then lists the labels a fresh draft has that it doesn't.",
+              ["flashtopic vocab draft breakfast",
+               "flashtopic vocab draft breakfast --from-build   # start from the vocab.yaml of an earlier `build`"]),
+    "count": ("tables and audit from the vocabulary file and the answers (free)", "Count the vocabulary file on the "
+              "answers: kw_tables.csv, audit.csv, precision_sample.csv, and tables.json, which names the regexes and "
+              "answers used. Reads neither the sweep nor the plan's regexes (only which tables are stances, for "
+              "the audit). --release counts a frozen version instead, into <out>/releases/v<N>/, and refuses "
+              "answers other than the release's unless --force. The previous outputs go to .history/<n>/ first.",
+              ["flashtopic vocab count breakfast", "flashtopic vocab count breakfast --release 2"]),
+    "merge": ("merge labels, or rename one, in the vocabulary file (free)", "Merge labels of one table into the first: "
+              "all their patterns and examples, under its name or --name. The old names are kept in `was`. The rest of "
+              "the file, comments included, stays as it is.",
+              ["flashtopic vocab merge breakfast 'Foods: Oatmeal' Porridge 'Rolled oats'",
+               "flashtopic vocab merge breakfast 'Foods: Oatmeal' --name 'Oatmeal and porridge'   # a rename"]),
+    "release": ("freeze the reviewed vocabulary as a numbered version (for people, not agents)", "Write "
+                "<releases>/<run>/v<N>.yaml: every regex, with its hash and the commit it came from. Needs an up-to-date "
+                "count, no check failures and a committed vocab file. This is the approval of the tables; --confirm "
+                "takes the 8-character hash `status` shows.",
+                ["flashtopic vocab release breakfast --confirm 3fa9c2e1 --changes 'Porridge merged into Oatmeal'",
+                 "flashtopic vocab release breakfast --confirm 3fa9c2e1 --dry-run"]),
+    "releases": ("list the releases and check that none was edited (read-only)", "Each release's date, size, hash and "
+                 "note. Exit 4 if a file no longer matches its own hash.",
+                 ["flashtopic vocab releases", "flashtopic vocab releases breakfast --json"]),
     "check": ("failing examples, lints and low precision (read-only)", "Summarise audit.csv (and precision.csv "
               "after judge). Exit 4 if a kind in check.fail_on fails. With several runs, also compares their "
               "vocabularies.",
@@ -1052,7 +1511,8 @@ COMMANDS = {
     "diff": ("regex and share changes since an earlier build (read-only)", "Compare the current build with a "
              "snapshot in .history (default: the last): labels added, removed or with a new regex, and the "
              "largest share changes.",
-             ["flashtopic vocab diff breakfast", "flashtopic vocab diff breakfast --since 1 --json"]),
+             ["flashtopic vocab diff breakfast", "flashtopic vocab diff breakfast --since 1 --json",
+              "flashtopic vocab diff breakfast --release 2   # the edits since v2, on the same answers"]),
     "site": ("the page of approved tables (free)", "Write the page for site.runs. Exit 3 if a run's tables are "
              "not approved.", ["flashtopic vocab site --dry-run", "flashtopic vocab site"]),
     "run": ("every stage up to the next gate", "Curate, sweep and plan; stop at the plan gate (exit 3) until it is "
@@ -1065,8 +1525,10 @@ def add_parser(sub) -> None:
     """Add ``vocab`` and its verbs to the root parser's subparsers."""
     common = _common()
     v = sub.add_parser("vocab", help="keyword tables from a project folder's flashtopic.yaml",
-                       description="Keyword tables per run: curate → sweep → plan → [approve plan] → build → check "
-                                   "→ judge → [approve tables] → site. `status` says what to run next.",
+                       description="Keyword tables per run: curate → sweep → plan → [approve plan] → draft, then edit the "
+                                   "vocabulary file: count → check → judge → [release] → site. `status` says what to "
+                                   "run next. Without a `vocab` file setting, build and approve tables take the place "
+                                   "of draft, count and release.",
                        epilog=_examples("flashtopic vocab status", "flashtopic vocab run breakfast --yes",
                                         "flashtopic help exit-codes"),
                        formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1101,6 +1563,25 @@ def add_parser(sub) -> None:
     p.add_argument("-n", "--dry-run", action="store_true", help="check --confirm; approve nothing")
     p = verb("build", cmd_build)
     _runs_arg(p), _mutating(p, "rebuild even if up to date")
+    p = verb("draft", cmd_draft)
+    _runs_arg(p), _limit(p)
+    p.add_argument("--from-build", action="store_true", help="copy the vocab.yaml of an earlier `build` instead of drafting")
+    p.add_argument("-n", "--dry-run", action="store_true", help="show what would happen; change nothing")
+    p = verb("count", cmd_count)
+    _runs_arg(p), _mutating(p, "count again even if up to date")
+    p.add_argument("--release", type=int, metavar="N", help="count release v<N> instead of the vocabulary file")
+    p = verb("merge", cmd_merge)
+    p.add_argument("run", metavar="RUN", help="the run")
+    p.add_argument("label", metavar="LABEL", help="'Table: Label', the one to keep")
+    p.add_argument("labels", nargs="*", metavar="OTHER", help="labels of the same table to merge into it")
+    p.add_argument("--name", help="the merged label's name (default: LABEL's)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="show the merged label; write nothing")
+    p = verb("release", cmd_release)
+    p.add_argument("run", metavar="RUN", help="the run")
+    p.add_argument("--confirm", required=True, metavar="HASH8", help="the hash `flashtopic vocab status RUN` shows")
+    p.add_argument("--changes", metavar="TEXT", help="a line or two on what changed since the last version")
+    p.add_argument("-n", "--dry-run", action="store_true", help="check everything; write nothing")
+    _runs_arg(verb("releases", cmd_releases))
     p = verb("check", cmd_check)
     _runs_arg(p), _limit(p)
     p = verb("show", cmd_show)
@@ -1113,6 +1594,7 @@ def add_parser(sub) -> None:
     p = verb("diff", cmd_diff)
     p.add_argument("run", metavar="RUN", help="the run")
     p.add_argument("--since", type=int, metavar="N", help="compare with snapshot N in .history (default: the last)")
+    p.add_argument("--release", type=int, metavar="N", help="compare the vocabulary file with release v<N>")
     _limit(p)
     p = verb("site", cmd_site)
     _mutating(p, "accepted for symmetry; the page is always rewritten")
@@ -1141,11 +1623,15 @@ def emit_error(e: CliError, *, as_json: bool) -> int:
 
 
 def run_command(args) -> int:
+    from flashtopic.vocab.project import ConfigError
+
     out = out_from(args)
     try:
         return args.func(args, out)
     except CliError as e:
         return emit_error(e, as_json=out.json)
+    except ConfigError as e:
+        return emit_error(CliError("BAD_CONFIG", "; ".join(e.problems), exit=CONFIG, details=e.problems), as_json=out.json)
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:

@@ -31,7 +31,7 @@ from typing import Mapping
 import pandas as pd
 
 from flashtopic import llm
-from flashtopic.vocab.vocabulary import Table, Vocabulary
+from flashtopic.vocab.vocabulary import Table, Vocabulary, _findable
 
 DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-5.5"
 
@@ -236,9 +236,14 @@ def parse_review(text: str, *, cut_off: bool = False) -> tuple[Vocabulary, list[
             lab = {"regex": lab} if isinstance(lab, str) else (lab or {})
             rx = str(lab.get("regex", ""))
             try:
+                findable = _findable(lab.get("findable") or "yes", f"{tname}: {name}")
+            except ValueError:  # the model was unsure in its own words: keep the label, its count a lower bound
+                changes.append(f"{tname}: {name}: findable {lab.get('findable')!r} is not yes or partial; kept as partial")
+                findable = "partial"
+            try:
                 re.compile(rx, re.I)
                 v.add(str(tname), str(name), rx, scope=lab.get("scope", "text") or "text",
-                      note=str(lab.get("note") or ""), findable=str(lab.get("findable") or "yes"))
+                      note=str(lab.get("note") or ""), findable=findable)
             except (re.error, ValueError) as e:
                 changes.append(f"dropped {tname}: {name} — bad label {rx!r} ({e})")
     nf = []

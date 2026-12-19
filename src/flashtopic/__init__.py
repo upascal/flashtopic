@@ -15,7 +15,7 @@ every stage takes.
 
 from __future__ import annotations
 
-__version__ = "0.8.3"
+__version__ = "0.9.0"
 
 from typing import TYPE_CHECKING
 

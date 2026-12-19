@@ -32,6 +32,15 @@ the label's own match. That separates a stance from a mention::
             regex: '\\bfrance\\b|\\bfrench\\b'
             cue: 'recogni[sz]'
 
+``was`` lists a label's earlier names (after a rename or a merge), so a comparison with an older
+version pairs the rows up. ``concept: <name>`` instead of ``regex`` takes the pattern and
+examples of a shared concept (see :func:`flashtopic.vocab.plan.load_concepts`); pass the concepts
+to :func:`load_vocabulary`::
+
+          Overcast:
+            concept: Cloudy weather
+            was: [Grey skies]
+
 Table and label order is the report's row order. ``covers`` entries are sweep categories; ``group:<role>`` limits a
 category to sweep rows with that role.
 """
@@ -62,6 +71,7 @@ class Label:
     must_not_match: list[str] = field(default_factory=list)
     cue: str = ""
     within: str = "sentence"
+    was: list[str] = field(default_factory=list)
     _rx: re.Pattern | None = field(default=None, repr=False, compare=False)
     _cue_rx: re.Pattern | None = field(default=None, repr=False, compare=False)
 
@@ -140,10 +150,12 @@ class Vocabulary:
 
     def add(self, table: str, name: str, regex: str, *, scope: str = "text", note: str = "",
             findable: str = "yes", must_match: list[str] | None = None,
-            must_not_match: list[str] | None = None, cue: str = "", within: str = "sentence") -> Label:
+            must_not_match: list[str] | None = None, cue: str = "", within: str = "sentence",
+            was: list[str] | None = None) -> Label:
         t = self.tables.setdefault(table, Table(table))
         lab = Label(table, name, regex, scope, note, findable, [str(x) for x in must_match or []],
-                    [str(x) for x in must_not_match or []], str(cue or ""), within or "sentence")
+                    [str(x) for x in must_not_match or []], str(cue or ""), within or "sentence",
+                    [str(x) for x in was or []])
         t.labels[name] = lab
         return lab
 
@@ -161,13 +173,14 @@ class Vocabulary:
             labs = {}
             for lab in t.labels.values():
                 if (lab.scope == "text" and not lab.note and lab.findable == "yes" and not lab.must_match
-                        and not lab.must_not_match and not lab.cue):
+                        and not lab.must_not_match and not lab.cue and not lab.was):
                     labs[lab.name] = lab.regex
                 else:
                     labs[lab.name] = {"regex": lab.regex, **({"scope": lab.scope} if lab.scope != "text" else {}),
                                       **({"findable": lab.findable} if lab.findable != "yes" else {}),
                                       **({"cue": lab.cue} if lab.cue else {}),
                                       **({"within": lab.within} if lab.cue and lab.within != "sentence" else {}),
+                                      **({"was": list(lab.was)} if lab.was else {}),
                                       **({"note": lab.note} if lab.note else {}),
                                       **({"must_match": list(lab.must_match)} if lab.must_match else {}),
                                       **({"must_not_match": list(lab.must_not_match)} if lab.must_not_match else {})}
@@ -181,13 +194,22 @@ class Vocabulary:
             spec = spec or {}
             v.tables[tname] = Table(tname, covers=list(spec.get("covers") or []))
             for name, lab in (spec.get("labels") or {}).items():
+                rx = lab.get("regex") if isinstance(lab, dict) else lab
+                if isinstance(rx, (int, float)) and not isinstance(rx, bool):
+                    raise ValueError(f"{tname}: {name}: the pattern {rx!r} was read as a number; put it in quotes "
+                                     "(for example '1945'), so YAML keeps it as written")
                 if isinstance(lab, str):
                     v.add(tname, name, lab)
+                elif not isinstance(lab, dict) or not isinstance(rx, str):
+                    why = (f"takes its pattern from the concept {lab['concept']!r}; load it with the concepts"
+                           if isinstance(lab, dict) and lab.get("concept") else "has no regex")
+                    raise ValueError(f"{tname}: {name} {why}")
                 else:
                     v.add(tname, name, lab["regex"], scope=lab.get("scope", "text"), note=lab.get("note", ""),
-                          findable=lab.get("findable", "yes"), must_match=lab.get("must_match"),
+                          findable=_findable(lab.get("findable", "yes"), f"{tname}: {name}"),
+                          must_match=lab.get("must_match"),
                           must_not_match=lab.get("must_not_match"), cue=lab.get("cue", ""),
-                          within=lab.get("within", "sentence"))
+                          within=lab.get("within", "sentence"), was=lab.get("was"))
         return v
 
     @classmethod
@@ -203,14 +225,34 @@ class Vocabulary:
         return v
 
 
-def load_vocabulary(path: str | Path) -> Vocabulary:
+def _findable(x, where: str) -> str:
+    """``yes`` or ``partial``. YAML reads a bare yes as true, so that is yes too, and so is the
+    string 'True' that earlier versions of the LLM review step wrote for it."""
+    if x is True or x in ("yes", "True", "true"):
+        return "yes"
+    if x == "partial":
+        return "partial"
+    raise ValueError(f"{where}: findable is yes (the default) or partial, not {x!r}")
+
+
+def load_vocabulary(path: str | Path, concepts=None) -> Vocabulary:
+    """Read a vocabulary file. ``concepts`` (a path or dict, see
+    :func:`flashtopic.vocab.plan.load_concepts`) fills in labels written as ``concept: <name>``."""
     p = Path(path)
     text = p.read_text(encoding="utf-8")
     if p.suffix == ".json":
-        return Vocabulary.from_dict(json.loads(text)).compile()
-    import yaml
+        d = json.loads(text)
+    else:
+        import yaml
 
-    return Vocabulary.from_dict(yaml.safe_load(text)).compile()
+        d = yaml.safe_load(text)
+    if not isinstance(d, dict):
+        raise ValueError(f"{p} must be a mapping with 'tables'")
+    if concepts is not None:
+        from flashtopic.vocab.plan import fill_concepts
+
+        d = fill_concepts(d, concepts)
+    return Vocabulary.from_dict(d).compile()
 
 
 def save_vocabulary(v: Vocabulary, path: str | Path, *, header: str = "") -> Path:

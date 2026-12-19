@@ -133,6 +133,48 @@ def sweep_and_tag(sample: Mapping, groups: Mapping, *, corpus_topic: str, model:
     return res.entities, tags[TAG_COLS], res.cost + tcost
 
 
+def count_vocabulary(
+    texts: Mapping[str, Mapping],
+    groups: Mapping[str, Mapping],
+    vocab: Vocabulary,
+    out: str | Path,
+    *,
+    group_order: Sequence[str] | None = None,
+    families: Sequence[tuple[str, str]] | None = None,
+    stance_tables: Sequence[str] = (),
+    precision_per_label: int = 20,
+    log: Callable = print,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Vocabulary + answers → tables. Nothing else goes in: no plan, no sweep, no LLM.
+
+    ``texts`` and ``groups`` are ``{prompt name: {doc id: text}}`` and ``{prompt name: {doc id:
+    group}}``; with several prompts the ids become ``"<name>:<id>"`` and the shares are also
+    given by prompt. Groups are ordered by ``group_order``, else by ``families`` (see
+    :func:`order_groups`). Writes ``kw_tables.csv``, ``audit.csv`` and ``precision_sample.csv`` in
+    ``out``; returns (tables, audit)."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    multi = len(texts) > 1
+    all_texts, prompt_of = bundle(texts)
+    all_groups = {(f"{n}:{d}" if multi else d): g for n, gs in groups.items() for d, g in gs.items()}
+    order = list(group_order) if group_order else order_groups(
+        sorted({all_groups[d] for d in all_texts if all_groups.get(d)}), families=list(families or []))
+    log(f"   tables count all {len(all_texts)} answers")
+    X = match_matrix(all_texts, vocab)
+    sh = shares(X, all_groups, group_order=order)
+    if multi:
+        sh = pd.concat([sh.assign(by="model"), shares(X, prompt_of, group_order=list(texts)).assign(by="prompt")])
+    sh.to_csv(out / "kw_tables.csv", index=False)
+    audit = pd.concat([check_examples(vocab), lint_vocabulary(all_texts, vocab, matrix=X, stance_tables=stance_tables)],
+                      ignore_index=True)
+    audit.to_csv(out / "audit.csv", index=False)
+    counts = audit["kind"].value_counts()
+    precision_sample(all_texts, vocab, per_label=precision_per_label, groups=all_groups).to_csv(
+        out / "precision_sample.csv", index=False)
+    log(f"   audit: {len(audit)} warnings ({', '.join(f'{k} {v}' for k, v in counts.items()) or 'none'}) → {out / 'audit.csv'}")
+    return sh, audit
+
+
 def run_plan(
     prompts: Sequence[PromptData],
     out: str | Path,
@@ -289,25 +331,10 @@ def run_plan(
                 f"{df['precision'].median():.3f}, precision < 0.5: {(df['precision'] < 0.5).sum()} labels")
 
     # 5. tables: every answer, not only the swept sample
-    all_texts, prompt_of = bundle({p.name: p.texts for p in prompts})
-    all_groups = {key(p.name, d): g for p in prompts for d, g in p.groups.items()}
-    log(f"   tables count all {len(all_texts)} answers")
-    X = match_matrix(all_texts, vocab)
-    sh = shares(X, all_groups, group_order=models)
-    if multi:
-        sp = shares(X, prompt_of, group_order=names).assign(by="prompt")
-        sh = pd.concat([sh.assign(by="model"), sp])
-    sh.to_csv(out / "kw_tables.csv", index=False)
-    run.tables = sh
     stance = [x.name for x in plan.axes if x.kind == "claims"]
-    audit = pd.concat([check_examples(vocab), lint_vocabulary(all_texts, vocab, matrix=X, stance_tables=stance)],
-                      ignore_index=True)
-    audit.to_csv(out / "audit.csv", index=False)
-    run.audit = audit
-    counts = audit["kind"].value_counts()
-    ps = precision_sample(all_texts, vocab, per_label=precision_per_label, groups=all_groups)
-    ps.to_csv(out / "precision_sample.csv", index=False)
-    log(f"   audit: {len(audit)} warnings ({', '.join(f'{k} {v}' for k, v in counts.items()) or 'none'}) → {out / 'audit.csv'}")
+    run.tables, run.audit = count_vocabulary(
+        {p.name: p.texts for p in prompts}, {p.name: p.groups for p in prompts}, vocab, out, group_order=models,
+        stance_tables=stance, precision_per_label=precision_per_label, log=log)
     judge = [{"name": j.name, "kind": j.kind, "varies": j.varies, "evidence": j.evidence} for j in plan.judge_axes()]
     if judge:
         import yaml

@@ -384,7 +384,7 @@ def test_init_guesses_fields_and_refuses_to_overwrite(tmp_path, capsys, monkeypa
     rc, d, _ = js(capsys, "init", "--data", "a.jsonl", "--run", "q1")
     assert rc == 0 and d["config"]["defaults"]["fields"] == {"id": "response_id", "text": "answer", "group": "model",
                                                              "prompt": "question"}
-    assert yaml.safe_load(Path("flashtopic.yaml").read_text())["runs"]["q1"]["data"] == "a.jsonl"
+    assert yaml.safe_load(Path("flashtopic.yaml").read_text())["table_sets"]["q1"]["data"] == "a.jsonl"
     rc, _, err = cli(capsys, "init")
     assert rc == 1 and "--force" in err
 
@@ -470,7 +470,7 @@ def test_skills_name_only_real_commands_and_flags():
         for line in re.findall(r"`(flashtopic [^`]+)`", text) + re.findall(r"^(flashtopic .+)$", text, re.M):
             line = line.split("#")[0].strip()
             argv = [a.replace("RUN", "r").replace("REGEX", "x") for a in shlex.split(line)[1:]]
-            if len(argv) < 2 or argv[-1] == "approve":  # prose mentions of a command, not calls
+            if len(argv) < 2 or argv[-1] in ("approve", "release", "merge"):  # prose mentions of a command, not calls
                 continue
             try:
                 parser.parse_args(argv)

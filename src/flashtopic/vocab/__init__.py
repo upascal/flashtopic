@@ -148,6 +148,7 @@ _LAZY = {
     'union_vocabularies': 'flashtopic.vocab.plan',
     'apply_concepts': 'flashtopic.vocab.plan',
     'consistency_report': 'flashtopic.vocab.plan',
+    'fill_concepts': 'flashtopic.vocab.plan',
     'load_concepts': 'flashtopic.vocab.plan',
     'load_plan': 'flashtopic.vocab.plan',
     'name_variation': 'flashtopic.vocab.plan',
@@ -162,6 +163,7 @@ _LAZY = {
     'PlanRun': 'flashtopic.vocab.pipeline',
     'PromptData': 'flashtopic.vocab.pipeline',
     'per_model_sample': 'flashtopic.vocab.pipeline',
+    'count_vocabulary': 'flashtopic.vocab.pipeline',
     'run_plan': 'flashtopic.vocab.pipeline',
     'sweep_and_tag': 'flashtopic.vocab.pipeline',
     'judge_precision': 'flashtopic.vocab.precision',
@@ -182,6 +184,15 @@ _LAZY = {
     'Vocabulary': 'flashtopic.vocab.vocabulary',
     'load_vocabulary': 'flashtopic.vocab.vocabulary',
     'save_vocabulary': 'flashtopic.vocab.vocabulary',
+    'merge_in_file': 'flashtopic.vocab.edit',
+    'Release': 'flashtopic.vocab.release',
+    'ReleaseError': 'flashtopic.vocab.release',
+    'answers_hash': 'flashtopic.vocab.release',
+    'content_hash': 'flashtopic.vocab.release',
+    'git_source': 'flashtopic.vocab.release',
+    'list_releases': 'flashtopic.vocab.release',
+    'load_release': 'flashtopic.vocab.release',
+    'write_release': 'flashtopic.vocab.release',
 }
 
 __all__ = [
@@ -198,6 +209,8 @@ __all__ = [
     "save_vocabulary", "share_grid", "shares", "spread", "sweep_docs", "sweep_match", "sweep_system_prompt",
     "tag_ngrams", "Curated", "curate", "OfflineError", "PlanRun", "PromptData", "per_model_sample", "run_plan", "sweep_and_tag",
     "heatmap_svg", "order_groups", "union_vocabularies",
+    "count_vocabulary", "fill_concepts", "merge_in_file", "Release", "ReleaseError", "answers_hash", "content_hash",
+    "git_source", "list_releases", "load_release", "write_release",
 ]
 
 
