@@ -1,6 +1,6 @@
-"""Typed-question document classifier (Jev-style) behind a protocol, with a disk cache.
+"""Typed-question document classifier (a decision model) behind a protocol, with a disk cache.
 
-A *decision model* such as TypeSafe's Jev takes one piece of state (here: a document) and a
+A *decision model* (TypeSafe's Jev, or any model on OpenRouter's Decisions endpoint) takes one piece of state (here: a document) and a
 set of typed questions, and returns a probability per answer in a single forward pass:
 
 * ``noul``   — yes/no                → ``p_yes``
@@ -13,12 +13,33 @@ whole-corpus surrogate ``f`` (see ``surrogate.py``). The gold judge stays ``judg
 
 The model sits behind :class:`DocClassifier` so the OpenRouter Decisions endpoint, an
 open-source replica, and a :class:`MockClassifier` (tests, the pilot self-check) are
-interchangeable. :class:`JevClassifier` takes an injectable ``transport`` so the request
+interchangeable. :class:`DecisionsClassifier` takes an injectable ``transport`` so the request
 building and response parsing are testable without network.
 
 Answers are cached on disk per ``(classifier, document, question content)`` — mirroring
 ``judge.py`` — so re-runs and question-set edits only pay for what changed. Errors are
 never cached.
+
+Set rules (``rules=`` on :func:`classify_docs` / :func:`build_request`): one text that
+applies to every question in a set. A Decisions request has no system prompt, only
+``state`` and per-question ``instructions``, so where the rules go is a setting,
+``rules_in`` on :class:`DecisionsClassifier`:
+
+* ``"state"`` (default) — ``state`` becomes two messages, the rules as a ``developer``
+  message and the document as a ``user`` message. The rules are said once per request, ahead
+  of the document, the way a system prompt would be. OpenRouter's v1 reference (Dec 2026)
+  documents ``state`` as a string, object or array of content parts and says nothing about
+  message roles. A live check on ``openai/gpt-6-luna-decisions`` accepted this shape and
+  followed the rules (reversing a rule reversed the answers). Check it on a sample before
+  trusting it on another model.
+* ``"instructions"`` — the rules are prepended to every question's ``instructions``: for a
+  server whose ``state`` must be a plain string. Costs the rules once per question.
+
+Without rules ``state`` stays the plain document string, so existing requests and caches are
+unchanged. The rule text and its placement are part of each answer's cache key.
+
+Documents longer than ``doc_char_cap`` are cut; each answer says so (``truncated``) and
+:func:`classify_docs` warns (:class:`~flashtopic.prevalence.clip.DocumentTruncated`).
 """
 
 from __future__ import annotations
@@ -35,12 +56,16 @@ from typing import Any, Awaitable, Callable, Protocol, Sequence, runtime_checkab
 from flashtopic.llm import (
     _backoff, _config, _get_semaphore, billed_cost_usd, configure_concurrency, record_usage,
 )
+from flashtopic.prevalence.clip import DOC_CHAR_CAP, clip, warn_truncated
+from flashtopic.prevalence.codebook import normalize_rules, rules_hash
 
 QUESTION_KINDS = ("noul", "choice", "score")
 _DEFAULT_CACHE_DIR = Path.cwd() / ".flashtopic_cache" / "classifier"
-_DOC_CHAR_CAP = 16000  # same cap as the judge — one full document
+_DOC_CHAR_CAP = DOC_CHAR_CAP  # same cap as the judge (clip.py)
 _DEFAULT_MODEL = "typesafe/jev-1.13"
-_DECISIONS_PATH = "/api/alpha/decisions"
+_DECISIONS_PATH = "/api/v1/decisions"  # the older /api/alpha/decisions is still accepted
+RULES_PLACEMENTS = ("state", "instructions")
+RULES_HEAD = "RULES FOR EVERY QUESTION IN THIS SET:"
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +139,7 @@ class Answer:
     dist: tuple[float, ...] | None = None  # choice / score, aligned with Question.options
     confidence: float | None = None
     error: str | None = None
+    truncated: bool = False  # the document was cut to doc_char_cap (not cached: set per call)
 
     @property
     def ok(self) -> bool:
@@ -135,6 +161,8 @@ class DocClassifier(Protocol):
     name: str  # part of the cache key — distinct models never share answers
 
     async def classify(self, doc_text: str, questions: Sequence[Question]) -> list[Answer]: ...
+    # A classifier that takes set rules accepts ``classify(..., rules=text)`` and may say
+    # where it puts them with a ``rules_in`` attribute (part of the cache key).
 
 
 # --------------------------------------------------------------------------- #
@@ -149,10 +177,13 @@ class MockClassifier:
         self.rule = rule or keyword_rule
         self.calls = 0
         self.questions_seen = 0
+        self.rules_seen: list[str | None] = []
 
-    async def classify(self, doc_text: str, questions: Sequence[Question]) -> list[Answer]:
+    async def classify(self, doc_text: str, questions: Sequence[Question],
+                       *, rules: str | None = None) -> list[Answer]:
         self.calls += 1
         self.questions_seen += len(questions)
+        self.rules_seen.append(rules)
         return [self.rule(doc_text, q) for q in questions]
 
 
@@ -181,25 +212,34 @@ def keyword_rule(doc_text: str, q: Question) -> Answer:
 
 
 # --------------------------------------------------------------------------- #
-# Jev over the OpenRouter Decisions endpoint
+# Any decision model over the OpenRouter Decisions endpoint
 # --------------------------------------------------------------------------- #
 Transport = Callable[[dict], Awaitable[dict]]
 
 
 def decisions_url(base_url: str | None = None) -> str:
-    """``https://openrouter.ai/api/v1`` → ``https://openrouter.ai/api/alpha/decisions``."""
+    """``https://openrouter.ai/api/v1`` → ``https://openrouter.ai/api/v1/decisions``."""
     base = (base_url or _config["base_url"] or "https://openrouter.ai/api/v1").rstrip("/")
     base = re.sub(r"/api/v\d+$", "", base)
     return base + _DECISIONS_PATH
 
 
 def build_request(model: str, doc_text: str, questions: Sequence[Question],
-                  *, doc_char_cap: int = _DOC_CHAR_CAP) -> dict:
-    return {
-        "model": model,
-        "state": doc_text[:doc_char_cap],
-        "questions": {q.qid: q.to_wire() for q in questions},
-    }
+                  *, doc_char_cap: int = _DOC_CHAR_CAP, rules: str | None = None,
+                  rules_in: str = "state") -> dict:
+    """The Decisions request body. ``rules`` / ``rules_in``: see the module docstring."""
+    if rules_in not in RULES_PLACEMENTS:
+        raise ValueError(f"rules_in must be one of {RULES_PLACEMENTS}, got {rules_in!r}")
+    r = normalize_rules(rules)
+    doc = clip(doc_text, doc_char_cap)[0]
+    wire = {q.qid: q.to_wire() for q in questions}
+    state: Any = doc
+    if r and rules_in == "state":
+        state = [{"role": "developer", "content": r}, {"role": "user", "content": doc}]
+    elif r:
+        for w in wire.values():
+            w["instructions"] = f"{RULES_HEAD}\n{r}\n\n{w['instructions']}"
+    return {"model": model, "state": state, "questions": wire}
 
 
 def _find_answers(resp: dict, qids: Sequence[str]) -> dict:
@@ -246,6 +286,9 @@ def parse_answers(questions: Sequence[Question], resp: dict) -> list[Answer]:
             out.append(Answer(q.qid, error="missing"))
             continue
         try:
+            kind = a.get("type")  # v1 answers are typed: {"type": "noul", "noul": p} or {"type": "refusal"}
+            if kind is not None and kind != q.kind:
+                raise ValueError(f"answered as {kind!r}, asked as {q.kind!r}")
             conf = a.get("confidence")
             conf = float(conf) if conf is not None else None
             if q.kind == "noul":
@@ -254,6 +297,8 @@ def parse_answers(questions: Sequence[Question], resp: dict) -> list[Answer]:
                     raise ValueError("no noul probability")
                 out.append(Answer(q.qid, p_yes=min(1.0, max(0.0, float(p))), confidence=conf))
             else:
+                # v1: choice keyed by option, score by level index ("0", "1", ...); the
+                # answer's own "choice" / "score" field is the argmax / expected level.
                 dist = _as_dist(a.get("probabilities", a.get("distribution")), q.options)
                 if dist is None:
                     raise ValueError("no aligned distribution")
@@ -275,19 +320,29 @@ async def _http_transport(payload: dict, *, url: str, api_key: str, timeout: flo
         return r.json()
 
 
-class JevClassifier:
-    """Jev via the OpenRouter Decisions endpoint (or any server speaking the same format).
+class DecisionsClassifier:
+    """A decision model via OpenRouter's Decisions endpoint (or any server speaking the same
+    format): ``DecisionsClassifier("openai/gpt-6-luna-decisions")``. The model is required;
+    :class:`JevClassifier` is this with Jev as the default.
+
+    ``name`` is ``decisions:<model>``: the cache folder, so two models never share answers.
+    The question body (:meth:`Question.to_wire`) was verified live against
+    ``typesafe/jev-1.13``; check one request before a large run on another model.
 
     ``transport(payload) -> response_json`` is injectable; the default posts to
     :func:`decisions_url` with the same key/base URL ``flashtopic.llm`` uses. Questions are
     sent in chunks of ``max_questions_per_request`` (the endpoint's cap is undocumented;
     32 is conservative) under ``llm``'s concurrency semaphore, with its backoff on
-    transient failures.
+    transient failures. ``rules_in`` says where set rules go (module docstring). A
+    ``doc_char_cap`` other than the default is part of ``name``, so answers to a document
+    cut at one length are never reused for another.
     """
+
+    _NAME_PREFIX = "decisions"
 
     def __init__(
         self,
-        model: str = _DEFAULT_MODEL,
+        model: str,
         *,
         transport: Transport | None = None,
         base_url: str | None = None,
@@ -296,12 +351,16 @@ class JevClassifier:
         max_attempts: int = 4,
         timeout: float = 60.0,
         doc_char_cap: int = _DOC_CHAR_CAP,
+        rules_in: str = "state",
     ):
+        if rules_in not in RULES_PLACEMENTS:
+            raise ValueError(f"rules_in must be one of {RULES_PLACEMENTS}, got {rules_in!r}")
         self.model = model
-        self.name = f"jev:{model}"
+        self.name = f"{self._NAME_PREFIX}:{model}" + (f"@cap{doc_char_cap}" if doc_char_cap != _DOC_CHAR_CAP else "")
         self.max_q = max(1, max_questions_per_request)
         self.max_attempts = max_attempts
         self.doc_char_cap = doc_char_cap
+        self.rules_in = rules_in
         if transport is None:
             url = decisions_url(base_url)
             key = api_key or _config["api_key"]
@@ -313,8 +372,10 @@ class JevClassifier:
 
         self.transport = transport
 
-    async def _call(self, doc_text: str, questions: Sequence[Question]) -> list[Answer]:
-        payload = build_request(self.model, doc_text, questions, doc_char_cap=self.doc_char_cap)
+    async def _call(self, doc_text: str, questions: Sequence[Question],
+                    rules: str | None = None) -> list[Answer]:
+        payload = build_request(self.model, doc_text, questions, doc_char_cap=self.doc_char_cap,
+                                rules=rules, rules_in=self.rules_in)
         sem = _get_semaphore()
         last: Exception | None = None
         for attempt in range(self.max_attempts):
@@ -332,10 +393,21 @@ class JevClassifier:
         record_usage(self.name, ok=False)
         return [Answer(q.qid, error=f"call failed: {str(last)[:200]}") for q in questions]
 
-    async def classify(self, doc_text: str, questions: Sequence[Question]) -> list[Answer]:
+    async def classify(self, doc_text: str, questions: Sequence[Question],
+                       *, rules: str | None = None) -> list[Answer]:
         chunks = [questions[i:i + self.max_q] for i in range(0, len(questions), self.max_q)]
-        results = await asyncio.gather(*(self._call(doc_text, c) for c in chunks))
+        results = await asyncio.gather(*(self._call(doc_text, c, rules) for c in chunks))
         return [a for chunk in results for a in chunk]
+
+
+class JevClassifier(DecisionsClassifier):
+    """:class:`DecisionsClassifier` with TypeSafe's Jev as the default model. Kept for code
+    written before the rename; its ``name`` stays ``jev:<model>`` so existing caches still hit."""
+
+    _NAME_PREFIX = "jev"
+
+    def __init__(self, model: str = _DEFAULT_MODEL, **kw):
+        super().__init__(model, **kw)
 
 
 # --------------------------------------------------------------------------- #
@@ -355,31 +427,45 @@ def _load_cache(path: Path) -> dict[str, dict]:
     return {}
 
 
+def _answer_key(q: Question, clf: DocClassifier, rules: str | None) -> str:
+    """Cache key of one answer: the question's content, plus the set rules and where the
+    classifier puts them when there are rules (so rule-free keys are unchanged)."""
+    rh = rules_hash(rules)
+    return f"{q.content_hash}|rules={rh}|{getattr(clf, 'rules_in', '')}" if rh else q.content_hash
+
+
 async def classify_doc(
     clf: DocClassifier, doc_id: int, doc_text: str, questions: Sequence[Question],
-    *, cache_dir: Path = _DEFAULT_CACHE_DIR,
+    *, cache_dir: Path = _DEFAULT_CACHE_DIR, rules: str | None = None,
 ) -> list[Answer]:
-    """Answer every question for one document, calling the model only for uncached ones."""
+    """Answer every question for one document, calling the model only for uncached ones.
+
+    ``rules``: set rules sent with every question (the classifier must accept ``rules=``)."""
     path = _cache_path(clf.name, doc_id, cache_dir)
     cached = _load_cache(path)
-    by_hash = {q.content_hash: q for q in questions}
-    missing = [q for h, q in by_hash.items() if h not in cached]
+    by_hash = {_answer_key(q, clf, rules): q for q in questions}
+    missing_keys = [h for h in by_hash if h not in cached]
+    missing = [by_hash[h] for h in missing_keys]
     fresh: dict[str, Answer] = {}
     if missing:
-        answers = await clf.classify(doc_text, missing)
-        for q, a in zip(missing, answers):
+        kw = {"rules": rules} if normalize_rules(rules) else {}
+        answers = await clf.classify(doc_text, missing, **kw)
+        for h, q, a in zip(missing_keys, missing, answers):
             a.qid = q.qid
-            fresh[q.content_hash] = a
+            fresh[h] = a
         good = {h: a.to_dict() for h, a in fresh.items() if a.ok}
         if good:
             cached.update(good)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(cached))
+    cap = getattr(clf, "doc_char_cap", None)
+    truncated = cap is not None and len(doc_text) > cap
     out: list[Answer] = []
     for q in questions:
-        h = q.content_hash
+        h = _answer_key(q, clf, rules)
         a = Answer.from_dict(fresh[h].to_dict() if h in fresh else cached[h])
         a.qid = q.qid  # keyed by content; two qids with identical content get their own row
+        a.truncated = truncated
         out.append(a)
     return out
 
@@ -392,8 +478,14 @@ async def classify_docs(
     concurrency: int = 8,
     cache_dir: Path = _DEFAULT_CACHE_DIR,
     on_progress: Callable[[int, int], None] | None = None,
+    rules: str | None = None,
 ) -> dict[int, list[Answer]]:
-    """Classify every document (same question set), bounded concurrency, cached."""
+    """Classify every document (same question set), bounded concurrency, cached.
+
+    ``rules``: set rules sent with every question (module docstring). Warns once if any
+    document is longer than the classifier's ``doc_char_cap``."""
+    if (cap := getattr(clf, "doc_char_cap", None)) is not None:
+        warn_truncated([len(t) for t in doc_texts.values()], cap, f"classify {clf.name}")
     configure_concurrency(concurrency)
     gate = asyncio.Semaphore(concurrency)
     done = 0
@@ -402,7 +494,7 @@ async def classify_docs(
     async def _one(d: int, text: str):
         nonlocal done
         async with gate:
-            ans = await classify_doc(clf, d, text, questions, cache_dir=cache_dir)
+            ans = await classify_doc(clf, d, text, questions, cache_dir=cache_dir, rules=rules)
         done += 1
         if on_progress:
             on_progress(done, total)

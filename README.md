@@ -35,7 +35,7 @@ python -m spacy download en_core_web_trf  # optional: higher-accuracy NER / lemm
 ```
 
 To pin a release, which a project depending on flashtopic should do, add the tag:
-`flashtopic @ git+https://github.com/upascal/flashtopic@v0.9.0`. If you only need the LLM
+`flashtopic @ git+https://github.com/upascal/flashtopic@v0.10.0`. If you only need the LLM
 gateway or the prevalence estimators, the core install without an extra is enough.
 
 Set `Workspace(spacy_model="en_core_web_trf")` to run the NER + distinctiveness stages
@@ -184,22 +184,60 @@ membership prevalence is what it *corrects*, using the gold set to subtract the 
 surrogate's misclassification. Rare-topic CIs are recall-limited — the result carries a
 `reliable`/`min_cell` flag.
 
-### Classifier-fed surrogate (Jev pilot)
+**Set rules.** Rules that hold for every codebook in a set (the unit of analysis, whether a
+passing or hedged mention counts) are one text, passed as `rules=` to `run_judge`,
+`judge_design`, `judge_components` and `classify_docs`. The judge puts it in the system
+prompt; the Decisions classifier puts it in `state` as a `developer` message ahead of the
+document (`DecisionsClassifier(model, rules_in="instructions")` prepends it to each question instead).
+It is part of every cache key, and `freeze(cb, rules)` / `check_frozen(cb, rules)` pin it
+with the codebook, so changed rules break the freeze. Documents longer than `doc_char_cap`
+(16,000 characters by default) are cut: each result says `truncated`, and the batch call
+warns with `DocumentTruncated`.
+
+**Codebook set releases** (`flashtopic.prevalence.codebook_release`) version a set of
+codebooks with its rules, the way `flashtopic vocab release` versions keyword tables:
+`<folder>/v<N>.json`, never edited. `release_status(codebooks, rules, folder)` shows
+`unreleased` / `released` / `changed` and an 8-character hash; `write_release(...,
+confirm=<that hash>)` writes the next version, and only with it, so a release is a person's
+approval of exactly what they reviewed. `load_release` checks the file and returns
+codebooks frozen under its rules (pass `rules=release.rules` to the judges, which refuse any
+other rules); every verdict carries the `codebook_hash` it was judged under, and
+`release.label` (`facts@v2`) is what to record next to gold labels. `diff_releases(old,
+new_or_working_copy)` diffs the codebooks as the judge sees them, and the rules.
+`read_codebook_folder(dir)` reads a folder of codebook markdown files plus `rules.md`, and
+`git_source(*files)` records the commit they came from (and refuses uncommitted files).
+
+```python
+from pathlib import Path
+from flashtopic.prevalence.codebook_release import (
+    read_codebook_folder, release_status, write_release, load_release, git_source)
+
+cbs, rules = read_codebook_folder("codebooks/facts")
+release_status(cbs, rules, "codebooks/releases/facts")  # {'status': 'unreleased', 'hash8': '3fa9c2e1', ...}
+# a person checks diff_releases / the files, then:
+write_release(cbs, rules, "codebooks/releases/facts", id="facts", title="Fact codebooks",
+              source=git_source(*Path("codebooks/facts").glob("*.md")), confirm="3fa9c2e1")
+rel = load_release("codebooks/releases/facts/v1.json")
+run_judge(rel.codebook("fact_a"), design, texts, model=..., rules=rel.rules)
+```
+
+### Classifier-fed surrogate (decision-model pilot)
 
 The estimator is unbiased for *any* surrogate; the surrogate only sets the CI width, through
 the gold residuals `f − Y`. So a better `f` buys a tighter interval at the same gold budget —
 or the same interval with fewer gold labels, i.e. more topics per dollar. `flashtopic.prevalence`
-can build that `f` from a **decision model** (TypeSafe's Jev via OpenRouter's Decisions
-endpoint, or any replica speaking the same wire format) used as a *feature extractor*: each
+can build that `f` from a **decision model** (any model on OpenRouter's Decisions endpoint,
+such as TypeSafe's Jev, through `DecisionsClassifier(model)`, or a replica speaking the same
+wire format; `JevClassifier` is the same with Jev as the default) used as a *feature extractor*: each
 topic becomes a few typed questions (presence, depth-of-treatment, parent theme, sibling
 choice), the answers plus the deterministic signals feed a small cross-fitted logistic
 regression, and *that* is the surrogate. The generative judge stays the gold.
 
 ```python
-from flashtopic.prevalence import JevClassifier, MockClassifier, run_pilot_sync, write_report
+from flashtopic.prevalence import DecisionsClassifier, MockClassifier, run_pilot_sync, write_report
 
 # designs: {topic_id: (SampleDesign, gold_y)} from design_sample + run_judge, as above
-res = run_pilot_sync(ctx, topics, designs, JevClassifier("typesafe/jev-1.13"))
+res = run_pilot_sync(ctx, topics, designs, DecisionsClassifier("typesafe/jev-1.13"))
 write_report(res)           # flashtopic_output/jev_pilot.md — SE per candidate, verdict
 ```
 

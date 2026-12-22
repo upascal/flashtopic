@@ -45,8 +45,8 @@ def test_mock_satisfies_protocol_and_is_deterministic():
 
 
 def test_decisions_url_derivation():
-    assert decisions_url("https://openrouter.ai/api/v1") == "https://openrouter.ai/api/alpha/decisions"
-    assert decisions_url("https://example.com/") == "https://example.com/api/alpha/decisions"
+    assert decisions_url("https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1/decisions"
+    assert decisions_url("https://example.com/") == "https://example.com/api/v1/decisions"
 
 
 def test_build_request_and_parse_round_trip():
@@ -102,6 +102,21 @@ def test_jev_transport_injection_retries_then_reports_error():
     clf = JevClassifier(transport=dead, max_attempts=2)
     ans = asyncio.run(clf.classify("doc", Q[:1]))
     assert not ans[0].ok and "down" in ans[0].error
+
+
+def test_decisions_classifier_is_any_model_and_jev_keeps_its_cache_name():
+    from flashtopic.prevalence.classifier import DecisionsClassifier
+
+    async def t(payload):
+        return {}
+
+    other = DecisionsClassifier("openai/gpt-6-luna-decisions", transport=t)
+    assert other.name == "decisions:openai/gpt-6-luna-decisions"
+    with pytest.raises(TypeError):
+        DecisionsClassifier(transport=t)  # no default model: name the one you mean
+    jev = JevClassifier(transport=t)
+    assert isinstance(jev, DecisionsClassifier)
+    assert jev.model == "typesafe/jev-1.13" and jev.name == "jev:typesafe/jev-1.13"
 
 
 def test_cache_hits_skip_calls_and_never_store_errors(tmp_path):

@@ -14,6 +14,13 @@ others must connect (``R``: P is presented as the cause of O, in the same claim)
 Exclusions become ``near_misses``: named formulas saying which piece is missing
 (``(B1 | B2) & ~R`` — both mentioned without the link). Each component is
 asked separately, so a disagreement points at one condition rather than at a whole rule.
+
+**Set rules.** Rules that hold for every codebook in a set (what the unit of analysis is,
+whether a passing or hedged mention counts …) are one text, not a field repeated in each
+codebook. The judges take it as ``rules=`` and send it with every codebook; :func:`freeze`
+and :func:`check_frozen` take the same ``rules`` so a changed rule text breaks the freeze
+just as an edited codebook does. :func:`codebook_hash` is the identity of a codebook *as
+judged under* a rule text; with no rules it is ``content_hash``, so existing freezes hold.
 """
 
 from __future__ import annotations
@@ -228,17 +235,38 @@ class Codebook:
         return hashlib.sha256(render(self).encode()).hexdigest()[:16]
 
 
-def freeze(cb: Codebook) -> Codebook:
+def normalize_rules(rules: str | None) -> str:
+    """Set rules as the judges send them: stripped, ``""`` when there are none."""
+    return (rules or "").strip()
+
+
+def rules_hash(rules: str | None) -> str:
+    """Short hash of a set-rules text, ``""`` when there are none (cache keys skip it)."""
+    r = normalize_rules(rules)
+    return hashlib.sha256(r.encode()).hexdigest()[:16] if r else ""
+
+
+def codebook_hash(cb: Codebook, rules: str | None = None) -> str:
+    """Identity of a codebook judged under ``rules``: ``content_hash`` when there are no
+    rules, else a hash of the rendered codebook and the rule text together."""
+    r = normalize_rules(rules)
+    if not r:
+        return cb.content_hash
+    return hashlib.sha256(f"{render(cb)}\x1e{r}".encode()).hexdigest()[:16]
+
+
+def freeze(cb: Codebook, rules: str | None = None) -> Codebook:
     """Pin a codebook before its gold sample is drawn (re-editing after seeing gold labels
-    and re-estimating on the same sample would no longer be design-unbiased)."""
-    cb.frozen = cb.content_hash
+    and re-estimating on the same sample would no longer be design-unbiased). Pass the set
+    rules it will be judged under: they are part of what is pinned."""
+    cb.frozen = codebook_hash(cb, rules)
     return cb
 
 
-def check_frozen(cb: Codebook) -> None:
-    """Raise if a frozen codebook was edited after freezing."""
-    if cb.frozen and cb.frozen != cb.content_hash:
-        raise ValueError(f"{cb.topic_id}: codebook changed after it was frozen — "
+def check_frozen(cb: Codebook, rules: str | None = None) -> None:
+    """Raise if a frozen codebook, or the set rules it was frozen with, changed since."""
+    if cb.frozen and cb.frozen != codebook_hash(cb, rules):
+        raise ValueError(f"{cb.topic_id}: codebook or its set rules changed after it was frozen — "
                          "draw a new gold sample, or restore the frozen version.")
 
 

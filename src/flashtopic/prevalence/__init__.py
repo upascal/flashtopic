@@ -17,9 +17,17 @@ from flashtopic.prevalence.prototypes import (
 )
 from flashtopic.prevalence.sampling import SampleDesign, design_sample
 from flashtopic.prevalence.codebook import Codebook, build_codebook, render
+from flashtopic.prevalence.clip import DocumentTruncated
+from flashtopic.prevalence.codebook_release import (
+    CodebookRelease,
+    load_release as load_codebook_release,
+    release_status as codebook_release_status,
+    write_release as write_codebook_release,
+)
 from flashtopic.prevalence.judge import Verdict, judge_design, run_judge, verdicts_to_y
 from flashtopic.prevalence.classifier import (
     Answer,
+    DecisionsClassifier,
     DocClassifier,
     JevClassifier,
     MockClassifier,
@@ -47,10 +55,16 @@ __all__ = [
     "build_codebook",
     "render",
     "Verdict",
+    "DocumentTruncated",
+    "CodebookRelease",
+    "load_codebook_release",
+    "codebook_release_status",
+    "write_codebook_release",
     "judge_design",
     "run_judge",
     "verdicts_to_y",
     "Answer",
+    "DecisionsClassifier",
     "DocClassifier",
     "JevClassifier",
     "MockClassifier",
